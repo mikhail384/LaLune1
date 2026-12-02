@@ -145,14 +145,12 @@ jobs:
           if-no-files-found: error
 
   # ============================================================
-  #  Desktop macOS (СѓРЅРёРІРµСЂСЃР°Р»СЊРЅС‹Р№ Р±СЌРєРµРЅРґ + Flutter .app)
-  #  РќРµ Р±Р»РѕРєРёСЂСѓРµС‚ СЂРµР»РёР·: СЃРѕР±РёСЂР°РµС‚СЃСЏ СЃ continue-on-error.
+  #  Desktop macOS (universal backend and Flutter app)
   # ============================================================
   build-desktop-macos:
     name: Desktop macOS
     needs: prepare-version
     runs-on: macos-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -171,6 +169,8 @@ jobs:
 
       - name: Build universal backend
         working-directory: Backend/Desktop
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
           set -euo pipefail
           # Job logs require admin rights on this repository, so surface the
@@ -217,11 +217,32 @@ jobs:
           APP="Frontend/build/macos/Build/Products/Release/lalune.app"
           cp dist-macos/lalune-backend "$APP/Contents/Resources/lalune-backend"
           chmod +x "$APP/Contents/Resources/lalune-backend"
-          codesign --force --deep --sign - "$APP"
+          lipo -verify_arch x86_64 arm64 "$APP/Contents/MacOS/lalune"
+          lipo -verify_arch x86_64 arm64 "$APP/Contents/Resources/lalune-backend"
+          codesign --force --deep --preserve-metadata=entitlements --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
           mkdir -p Output
           ditto -c -k --keepParent "$APP" Output/LaLune-macOS.zip
           hdiutil create -volname LaLune -srcfolder "$APP" -ov -format UDZO Output/LaLune-macOS.dmg
           cp dist-macos/lalune-backend Output/lalune-backend-macos
+
+      - name: Install DMG and check bundled service startup
+        run: |
+          set -euo pipefail
+          bash -n Installer/install-macos.sh
+          bash Installer/install-macos.sh --dmg Output/LaLune-macOS.dmg --app-only
+          test_home="$(mktemp -d)"
+          HOME="$test_home" LALUNE_MACOS_INSTANCE=ci-smoke \
+            /Applications/LaLune.app/Contents/Resources/lalune-backend \
+            >"$test_home/backend.log" 2>&1 &
+          backend_pid=$!
+          trap 'kill "$backend_pid" 2>/dev/null || true; cat "$test_home/backend.log"; rm -rf "$test_home"' EXIT
+          curl -fsS --max-time 2 --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:1062/ping |
+            python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["ok"] and p["os"] == "macos" and p["instance"] == "ci-smoke", p'
+          test -s "$test_home/.la-lune/configs.db"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:1062/shutdown)" = 403
+          curl -fsS --max-time 2 -X POST -H 'X-LaLune-Instance: ci-smoke' http://127.0.0.1:1062/shutdown
+          wait "$backend_pid"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -1000,7 +1021,6 @@ jobs:
           path: release/linux
 
       - uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: Output-macOS
           path: release/macos
@@ -1059,8 +1079,7 @@ jobs:
             cp "release/openwrt-multi/lalune-openwrt-cores-$abi.zip" release/assets/
           done
           cp release/android/LaLune-Android.apk release/assets/
-          if [ -f release/macos/LaLune-macOS.zip ]; then cp release/macos/LaLune-macOS.zip release/assets/; fi
-          if [ -f release/macos/LaLune-macOS.dmg ]; then cp release/macos/LaLune-macOS.dmg release/assets/; fi
+          cp release/macos/LaLune-macOS.{zip,dmg} release/assets/
           cp release/token-fetcher/LaLuneTokenFetcher_Windows.zip release/assets/
           cp release/token-fetcher/LaLuneTokenFetcher_Linux.zip release/assets/
 
@@ -1122,6 +1141,8 @@ jobs:
             release/assets/Installer-Windows.zip
             release/assets/LaLune-Linux.zip
             release/assets/Backend-Linux.zip
+            release/assets/LaLune-macOS.zip
+            release/assets/LaLune-macOS.dmg
             release/assets/lalune-openwrt-backend
             release/assets/lalune-openwrt-cores-aarch64.zip
             release/assets/lalune-openwrt-backend-ramips
@@ -1151,18 +1172,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Attach macOS build (optional)
-        if: hashFiles('release/assets/LaLune-macOS.zip') != '' || hashFiles('release/assets/LaLune-macOS.dmg') != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          for asset in release/assets/LaLune-macOS.zip release/assets/LaLune-macOS.dmg; do
-            if [ -f "$asset" ]; then
-              gh release upload "${{ steps.version.outputs.tag }}" "$asset" --clobber
-            fi
-          done
-
       - name: Build and publish updater bundle
         if: ${{ github.event_name == 'workflow_dispatch' }}
         shell: bash
@@ -1172,8 +1181,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # This step runs only after the GitHub release has been created and
-          # the macOS assets have been attached by the preceding step.
+          # Verify the published release contains the macOS installer assets.
           RELEASE_ASSETS="$(gh release view "$UPDATE_VERSION" --json assets --jq '.assets[].name')"
           if ! grep -Eq '^LaLune-macOS\.(dmg|zip)$' <<< "$RELEASE_ASSETS"; then
             echo "::error::The release exists, but no LaLune-macOS.dmg/.zip was attached. Refusing to publish an incomplete update."

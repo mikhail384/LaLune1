@@ -134,7 +134,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 // ============================================================
 
 async fn ping(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(json!({
+    let mut status = json!({
         "ok": true,
         "version": "1.0.0",
         "os": std::env::consts::OS,
@@ -145,7 +145,19 @@ async fn ping(State(state): State<Arc<AppState>>) -> Json<Value> {
             .unwrap_or_default(),
         "platform": "desktop",
         "uptime": state.uptime(),
-    }))
+    });
+    if let Some(instance) = macos_instance() {
+        status["instance"] = json!(instance);
+    }
+    Json(status)
+}
+
+fn macos_instance() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        std::env::var("LALUNE_MACOS_INSTANCE").ok()
+    } else {
+        None
+    }
 }
 
 async fn version() -> Json<Value> {
@@ -159,9 +171,20 @@ async fn version() -> Json<Value> {
     }))
 }
 
-async fn shutdown(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn shutdown(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> impl axum::response::IntoResponse {
+    if let Some(instance) = macos_instance() {
+        let supplied = headers
+            .get("x-lalune-instance")
+            .and_then(|value| value.to_str().ok());
+        if supplied != Some(instance.as_str()) || headers.contains_key(axum::http::header::ORIGIN) {
+            return (axum::http::StatusCode::FORBIDDEN, Json(json!({"ok": false})));
+        }
+    }
     state.notify_shutdown();
-    Json(json!({"ok": true}))
+    (axum::http::StatusCode::OK, Json(json!({"ok": true})))
 }
 
 // ============================================================
