@@ -217,8 +217,8 @@ jobs:
           APP="Frontend/build/macos/Build/Products/Release/lalune.app"
           cp dist-macos/lalune-backend "$APP/Contents/Resources/lalune-backend"
           chmod +x "$APP/Contents/Resources/lalune-backend"
-          lipo -verify_arch x86_64 arm64 "$APP/Contents/MacOS/lalune"
-          lipo -verify_arch x86_64 arm64 "$APP/Contents/Resources/lalune-backend"
+          lipo "$APP/Contents/MacOS/lalune" -verify_arch x86_64 arm64
+          lipo "$APP/Contents/Resources/lalune-backend" -verify_arch x86_64 arm64
           codesign --force --deep --preserve-metadata=entitlements --sign - "$APP"
           codesign --verify --deep --strict "$APP"
           mkdir -p Output
