@@ -1,0 +1,68 @@
+name: Check LaLune on Apple Silicon
+
+on:
+  push:
+    branches: [codex/check-lalune-macos-arm64]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  arm64:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect the published disk images on arm64
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          for repo in Endlad2/LaLune mikhail384/LaLune; do
+            dmg="$RUNNER_TEMP/released.dmg"
+            volume="$(mktemp -d)"
+            curl -fLSs --retry 3 --max-time 120 "https://github.com/$repo/releases/latest/download/LaLune-macOS.dmg" -o "$dmg"
+            hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$volume" >/dev/null
+            trap 'hdiutil detach "$volume" -quiet' EXIT
+            app="$(find "$volume" -maxdepth 1 -type d -name '*.app' -print -quit)"
+            test -n "$app"
+            exec_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+            echo "Assessing $repo"
+            lipo "$app/Contents/MacOS/$exec_name" -verify_arch arm64
+            lipo "$app/Contents/Resources/lalune-backend" -verify_arch arm64
+            codesign --verify --deep --strict "$app" || echo "::warning::Signature verification failed for $repo"
+            spctl --assess --type execute --verbose=4 "$app" || echo "::warning::Gatekeeper rejected $repo"
+            hdiutil detach "$volume" -quiet
+            trap - EXIT
+          done
+      - name: Install and launch the updated universal app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: '46912066959'
+        run: |
+          set -euo pipefail
+          for attempt in {1..20}; do
+            if gh run download "$BUILD_RUN" --name Output-macOS --dir "$RUNNER_TEMP/lalune-dist"; then
+              break
+            fi
+            if [ "$attempt" = 20 ]; then exit 1; fi
+            sleep 30
+          done
+          bash Installer/install-macos.sh --dmg "$RUNNER_TEMP/lalune-dist/LaLune-macOS.dmg" --app-only
+          app=/Applications/LaLune.app
+          exec_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          lipo "$app/Contents/MacOS/$exec_name" -verify_arch arm64
+          lipo "$app/Contents/Resources/lalune-backend" -verify_arch arm64
+          test_home="$(sudo mktemp -d)"
+          sudo -n env HOME="$test_home" LALUNE_MACOS_INSTANCE=arm64-smoke \
+            "$app/Contents/Resources/lalune-backend" >"$RUNNER_TEMP/lalune-backend.log" 2>&1 &
+          service_pid=$!
+          trap 'curl -sS --max-time 5 -X POST -H "X-LaLune-Instance: arm64-smoke" http://127.0.0.1:1062/shutdown >/dev/null || true; cat "$RUNNER_TEMP/lalune-backend.log"' EXIT
+          curl -fsS --max-time 2 --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:1062/ping |
+            python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["ok"] and p["os"]=="macos" and p["instance"]=="arm64-smoke", p'
+          open -n "$app"
+          sleep 8
+          pgrep -x "$exec_name"
+          curl -fsS --max-time 5 -X POST -H 'X-LaLune-Instance: arm64-smoke' http://127.0.0.1:1062/shutdown
+          wait "$service_pid"
+          trap - EXIT
