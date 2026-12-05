@@ -21,7 +21,7 @@ VK Calls, TURN используется для обхода NAT, WRAP — для
 | Linux | ✅ | Flutter + Rust (axum) + TUN | `client-linux-x86_64` |
 | macOS | 🧪 | Flutter + Rust (axum) + utun + DMG installer | `client-macos-x86_64` |
 | Android | ✅ | Flutter + Kotlin + VpnService | `libclient-android-*.so` |
-| iOS 16.7+ | ✅ | Flutter + Swift + userspace SOCKS5 (incy) | `csqtt-core` (static lib) |
+| iOS 16.7+ | 🧪 | Flutter + Swift + userspace SOCKS5 (incy) | `csqtt-core` (static lib) |
 | OpenWRT | ✅ | Rust (axum) + `lalune0` + policy routing | встроенные CSQTT / CSQTTR / CSQTT 2.1.9 |
 | KeeneticOS | ✅ | Rust (axum) + Entware (OPKG) + `lalune0` | встроенные CSQTT / CSQTTR / CSQTT 2.1.9 |
 
