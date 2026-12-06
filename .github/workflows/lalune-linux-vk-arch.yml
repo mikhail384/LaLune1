@@ -1,281 +1,40 @@
-name: Build LaLune Linux Mint and Arch update
+name: Publish Linux Mint and Arch prerelease
 on:
   push:
-    branches: [linux-vk-arch-fix]
+    branches: [release-linux-vk-arch]
+
 permissions:
-  contents: read
-env:
-  PYTHONUTF8: '1'
-  FLUTTER_VERSION: '3.47.5'
-  RUST_VERSION: stable
-  LALUNE_VERSION: '1.0.1-linux-vk-arch'
-  TOTS_REVISION: 196e24432d3e60f4b54ad2204964199386ab0e99
-  MRTT_REPOSITORY: Endlad2/MRTT
-  MRTT_REVISION: stable
+  contents: write
+
 jobs:
-  build-token-fetcher:
-    name: "Token Fetcher (Go)"
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.22"
-          cache-dependency-path: |
-            Core/TokenFetcher/go.sum
-            Core/WbChatLogin/go.sum
-
-      - name: Go vet and tests
-        working-directory: Core/TokenFetcher
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go test ./...
-
-      - name: Build fetcher binaries
-        working-directory: Core/TokenFetcher
-        run: |
-          set -euo pipefail
-          sh build.sh
-
-      - name: Test and build standalone WB Chat login
-        working-directory: Core/WbChatLogin
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go test ./...
-          temp="$(mktemp -d)"
-          trap 'rm -rf "$temp"' EXIT
-          assets="$GITHUB_WORKSPACE/Backend/Desktop/assets"
-          mkdir -p "$assets"
-          for os in linux windows; do
-            suffix=
-            if [ "$os" = windows ]; then suffix=.exe; fi
-            name="wb-chat-login-$os-amd64$suffix"
-            GOOS="$os" GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
-              -ldflags "-s -w" -o "$temp/$name" .
-            gzip -n -c "$temp/$name" > "$assets/$name.gz"
-          done
-
-      - name: Verify embedded assets
-        run: |
-          set -euo pipefail
-          for asset in \
-            Backend/Desktop/assets/token-fetcher-linux-amd64.gz \
-            Backend/Desktop/assets/token-fetcher-windows-amd64.exe.gz \
-            Backend/Desktop/assets/wb-chat-login-linux-amd64.gz \
-            Backend/Desktop/assets/wb-chat-login-windows-amd64.exe.gz; do
-            [ -s "$asset" ] || { echo "::error::$asset missing"; exit 1; }
-            ls -la "$asset"
-          done
-
-      - name: Package release zips (legacy standalone fetcher)
-        run: |
-          set -euo pipefail
-          STAGE=Core/TokenFetcher/output/_staging
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE/vk-token-fetcher"
-          gunzip -c Backend/Desktop/assets/token-fetcher-linux-amd64.gz \
-            > "$STAGE/vk-token-fetcher/token-fetcher"
-          chmod +x "$STAGE/vk-token-fetcher/token-fetcher"
-          ( cd "$STAGE" && zip -qry "$GITHUB_WORKSPACE/Core/TokenFetcher/LaLuneTokenFetcher_Linux.zip" vk-token-fetcher )
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE/vk-token-fetcher"
-          gunzip -c Backend/Desktop/assets/token-fetcher-windows-amd64.exe.gz \
-            > "$STAGE/vk-token-fetcher/token-fetcher.exe"
-          ( cd "$STAGE" && zip -qry "$GITHUB_WORKSPACE/Core/TokenFetcher/LaLuneTokenFetcher_Windows.zip" vk-token-fetcher )
-          rm -rf "$STAGE"
-          ls -la Core/TokenFetcher/*.zip
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: TokenFetcher-Assets
-          path: Backend/Desktop/assets/*.gz
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LaLuneTokenFetcher-Zips
-          path: Core/TokenFetcher/LaLuneTokenFetcher_*.zip
-          if-no-files-found: error
-
-  build-mrtt-assets:
-    name: "MRTT core + MAX helper"
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.x"
-
-      - name: Checkout MRTT
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.MRTT_REPOSITORY }}
-          ref: ${{ env.MRTT_REVISION }}
-          path: mrtt-source
-          persist-credentials: false
-
-      - name: Test MRTT client
-        working-directory: mrtt-source/go_client
-        run: go test -ldflags=-checklinkname=0 ./...
-
-      - name: Build MRTT client and MDTT tunnel for desktop
-        shell: bash
-        run: |
-          set -euo pipefail
-          assets="$GITHUB_WORKSPACE/Backend/Desktop/assets"
-          mkdir -p "$assets"
-          for os in linux windows; do
-            suffix=
-            if [ "$os" = windows ]; then suffix=.exe; fi
-            name="mrtt-client-$os-amd64$suffix"
-            ( cd mrtt-source/go_client &&               GOOS="$os" GOARCH=amd64 CGO_ENABLED=0 go build -trimpath                 -ldflags "-s -w -checklinkname=0" -o "$RUNNER_TEMP/$name" . )
-            gzip -n -c "$RUNNER_TEMP/$name" > "$assets/$name.gz"
-
-            mdtt="mdtt-client-$os-amd64$suffix"
-            ( cd mrtt-source/mdtt &&               GOOS="$os" GOARCH=amd64 CGO_ENABLED=0 go build -trimpath                 -ldflags "-s -w" -o "$RUNNER_TEMP/$mdtt" ./cmd/client )
-            gzip -n -c "$RUNNER_TEMP/$mdtt" > "$assets/$mdtt.gz"
-          done
-
-      - name: Test and build MAX TURN helper
-        working-directory: Core/MaxTurn
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go test ./...
-          assets="$GITHUB_WORKSPACE/Backend/Desktop/assets"
-          mkdir -p "$assets"
-          for os in linux windows; do
-            suffix=
-            if [ "$os" = windows ]; then suffix=.exe; fi
-            name="max-turn-$os-amd64$suffix"
-            GOOS="$os" GOARCH=amd64 CGO_ENABLED=0 go build -trimpath               -ldflags "-s -w" -o "$RUNNER_TEMP/$name" .
-            gzip -n -c "$RUNNER_TEMP/$name" > "$assets/$name.gz"
-          done
-
-      - name: Verify MRTT assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          for asset in             Backend/Desktop/assets/mrtt-client-linux-amd64.gz             Backend/Desktop/assets/mrtt-client-windows-amd64.exe.gz             Backend/Desktop/assets/mdtt-client-linux-amd64.gz             Backend/Desktop/assets/mdtt-client-windows-amd64.exe.gz             Backend/Desktop/assets/max-turn-linux-amd64.gz             Backend/Desktop/assets/max-turn-windows-amd64.exe.gz; do
-            [ -s "$asset" ] || { echo "::error::$asset missing"; exit 1; }
-            ls -la "$asset"
-          done
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MRTT-Assets
-          path: Backend/Desktop/assets/*.gz
-          if-no-files-found: error
-
-  build-desktop-linux:
-    name: Desktop Linux
-    needs: [build-token-fetcher, build-mrtt-assets]
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Fetch VK token fetcher and WB login helper
-        uses: actions/download-artifact@v4
-        with:
-          name: TokenFetcher-Assets
-          path: Backend/Desktop/assets
-
-      - name: Fetch MRTT core, MAX helper and MDTT tunnel
-        uses: actions/download-artifact@v4
-        with:
-          name: MRTT-Assets
-          path: Backend/Desktop/assets
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: true
-
-      - name: Install Linux desktop build deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            clang cmake ninja-build pkg-config \
-            libgtk-3-dev liblzma-dev \
-            libstdc++-12-dev
-      - name: Install Pillow (РґР»СЏ make_icons.py)
-        run: python -m pip install --upgrade pip Pillow
-
-      - name: Generate icons
-        run: python make_icons.py
-
-      - name: Checkout ToTS
-        uses: actions/checkout@v4
-        with:
-          repository: Endlad2/ToTS
-          ref: ${{ env.TOTS_REVISION }}
-          path: tots-source
-          persist-credentials: false
-
-      - name: Build Linux ToTS core
-        working-directory: tots-source
-        run: cargo build --locked --release -p tots-client
-
-      - name: Build (CI mode)
-        run: python build.py --ci --target linux
-
-      - name: Package Linux ToTS core
-        run: |
-          set -euo pipefail
-          printf '%s\n' "$TOTS_REVISION" > tots-source/target/release/LATEST.ToTS
-          tar -czf Output/tots-client-x86_64-unknown-linux-gnu.tar.gz \
-            -C tots-source/target/release tots-client LATEST.ToTS \
-            -C "$PWD/tots-source" LICENSE NOTICE Providers/jazz-session/LICENSE
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Output-Linux
-          path: |
-            Output/*.zip
-            Output/tots-client-x86_64-unknown-linux-gnu.tar.gz
-          if-no-files-found: error
-
   publish:
-    needs: build-desktop-linux
+    if: github.repository == 'mikhail384/LaLune1'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: Output-Linux
-          path: release
-      - name: Verify and attach release files
+      - name: Verify and publish Linux files
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cd release
-          for f in LaLune-Linux.zip Backend-Linux.zip; do unzip -tq "$f"; done
+          gh release download lalune-linux-vk-arch --repo mikhail384/LaLune --pattern '*.zip' --pattern '*.tar.gz' --pattern 'install-linux.sh'
+          sha256sum --check <<'SUMS'
+          388d26a0c57eec0533c99a212a01dc82beb419c768dee7e9ef51120ce8eb1692  LaLune-Linux.zip
+          a7bdd7b37057b741e1118b085302c42f14bc76823b3914926de9831266cc5637  Backend-Linux.zip
+          4dc7f9e48cd1068b8d37b02a058291b01c201ba8be4b5a99efb5a0ec9dcac723  tots-client-x86_64-unknown-linux-gnu.tar.gz
+          b435eaccde56d2a68f0266e4b04598f25aea893a41da70e16024e7094e561a26  install-linux.sh
+          SUMS
+          unzip -tq LaLune-Linux.zip
+          unzip -tq Backend-Linux.zip
           tar -tzf tots-client-x86_64-unknown-linux-gnu.tar.gz >/dev/null
-          sed 's#^RELEASE_BASE=.*#RELEASE_BASE="${LALUNE_RELEASE_BASE:-https://github.com/mikhail384/LaLune/releases/download/lalune-linux-vk-arch}"#' ../Installer/install.sh > install-linux.sh
+          sed -i '/^RELEASE_BASE=/s#mikhail384/LaLune/releases/#mikhail384/LaLune1/releases/#' install-linux.sh
           bash -n install-linux.sh
-          sha256sum LaLune-Linux.zip Backend-Linux.zip install-linux.sh > SHA256SUMS-linux.txt
-          gh release upload lalune-linux-vk-arch LaLune-Linux.zip Backend-Linux.zip tots-client-x86_64-unknown-linux-gnu.tar.gz install-linux.sh SHA256SUMS-linux.txt --repo mikhail384/LaLune
+          sha256sum LaLune-Linux.zip Backend-Linux.zip tots-client-x86_64-unknown-linux-gnu.tar.gz install-linux.sh > SHA256SUMS-linux.txt
+          cat > notes.md <<'NOTES'
+          Тестовая сборка Linux x86_64 на базе LaLune 1.0.1-d96c994.
+
+          - Вход в ВК: добавлен запасной запуск системного Chromium и улучшена диагностика запуска браузера.
+          - Установщик: исправлена подготовка пакетов для установки, в том числе на Arch.
+          - Для установки скачайте `install-linux.sh` и запустите `bash install-linux.sh`. Установщик скачивает пакеты из этого релиза.
+          - Установка проверена на Debian. Вход в реальный аккаунт ВК и запуск на Mint XFCE и Arch ещё требуют проверки.
+          NOTES
+          gh release create lalune-linux-vk-arch LaLune-Linux.zip Backend-Linux.zip tots-client-x86_64-unknown-linux-gnu.tar.gz install-linux.sh SHA256SUMS-linux.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "LaLune Linux — Mint XFCE и Arch" --notes-file notes.md
