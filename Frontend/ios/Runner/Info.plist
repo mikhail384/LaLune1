@@ -19,11 +19,11 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.15</string>
+	<string>1.1.30</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>1001015</string>
+	<string>1001030</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 
