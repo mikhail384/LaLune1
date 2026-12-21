@@ -15,8 +15,8 @@ flock -n 9 || { echo 'Панель уже устанавливается.'; exit
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 echo 'LALUNE_PROGRESS|30|Скачиваем LaLune Panel…'
-curl -fLsS --proto '=https' --max-time 240 --retry 2 'https://github.com/mikhail384/LaLune1/releases/download/lalune-panel-preview-10/LaLune-Panel-vps-preview-10.tar.gz' -o "$work/panel.tar.gz"
-printf '%s  %s\n' '8343237646be0a2c45f2773bd459e7953af04befb8311f1629f83613e3aaa0cc' "$work/panel.tar.gz" | sha256sum -c
+curl -fLsS --proto '=https' --max-time 240 --retry 2 'https://github.com/mikhail384/LaLune1/releases/download/lalune-panel-1.1.31/LaLune-Panel-1.1.31.tar.gz' -o "$work/panel.tar.gz"
+printf '%s  %s\n' '9ac068c9a47d95679adb3bd805f9bbd48bdc3bcdf9d283276799c72fc6125467' "$work/panel.tar.gz" | sha256sum -c
 tar -xzf "$work/panel.tar.gz" -C "$work"
 # Embedded Core/Panel/install-terminal.sh overrides the pinned preview installer.
 printf '%s' '__TERMINAL_INSTALLER__' | base64 -d > "$work/LaLune-Panel/install-terminal.sh"
