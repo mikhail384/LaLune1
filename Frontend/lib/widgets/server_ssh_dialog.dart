@@ -12,6 +12,7 @@ import '../state/server_install_job.dart';
 import '../state/saved_servers.dart';
 import 'glass_dialog.dart';
 import 'point_dialog.dart';
+import 'panel_setup_report.dart';
 
 Future<void> chooseServerForInstall(
   BuildContext context,
@@ -333,6 +334,7 @@ class _ServerSshDialogState extends ConsumerState<_ServerSshDialog> {
           panelDomain: widget.panelDomain,
           verifyHost: _verifyHost,
           onProgress: progress,
+          onPanelSetup: job.updatePanelSetup,
         ),
         server: (
           protocol: widget.protocol,
@@ -400,7 +402,11 @@ class _ServerSshDialogState extends ConsumerState<_ServerSshDialog> {
         title: Text('Установка ${widget.protocol.label}'),
         content:
             result != null
-                ? ServerInstallResultDetails(result: result)
+                ? Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    ServerInstallResultDetails(result: result),
+                    if (widget.protocol == SshServerProtocol.panel && job.panelSetup != null)
+                      PanelSetupReport(snapshot: job.panelSetup!),
+                  ])
                 : widget.access != null
                 ? Column(
                   mainAxisSize: MainAxisSize.min,
@@ -410,6 +416,8 @@ class _ServerSshDialogState extends ConsumerState<_ServerSshDialog> {
                       const SizedBox(height: 12),
                       LinearProgressIndicator(value: job.percent / 100),
                       Text('${job.percent}% · ${job.status}'),
+                      if (widget.protocol == SshServerProtocol.panel && job.panelSetup != null)
+                        PanelSetupReport(snapshot: job.panelSetup!),
                     ],
                     if (_error case final error?) Text(error),
                   ],
@@ -512,6 +520,8 @@ class _ServerSshDialogState extends ConsumerState<_ServerSshDialog> {
                       if (_busy) ...[
                         LinearProgressIndicator(value: job.percent / 100),
                         Text('${job.percent}% · ${job.status}'),
+                      if (widget.protocol == SshServerProtocol.panel && job.panelSetup != null)
+                        PanelSetupReport(snapshot: job.panelSetup!),
                       ],
                       if (_error case final error?)
                         Text(
@@ -599,12 +609,13 @@ class _PanelAddressDialogState extends State<_PanelAddressDialog> {
 
   @override
   Widget build(BuildContext context) => GlassAlertDialog(
-    title: const Text('Адрес LaLune Panel'),
+    title: const Text('Установка LaLune Panel'),
     scrollable: true,
     content: Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const PanelSetupIntro(),
         DropdownButtonFormField<bool>(
           initialValue: _useDomain,
           isExpanded: true,

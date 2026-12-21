@@ -21,10 +21,14 @@ api="http://127.0.0.1:${port:-8080}/api/host/install"
 authorization() { printf 'header = "Authorization: Bearer %s"\n' "$token"; }
 current=$(authorization | curl --config - -fsS --noproxy '*' --retry 5 --retry-connrefused --max-time 8 "$api")
 if printf '%s' "$current" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("state") != "running")'; then
-  echo 'Установка ядер уже запущена. Ход работы доступен во вкладке «Ядра».'
-  exit 0
+  if printf '%s' "$current" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("mode") != "bootstrap")'; then
+    echo 'Такая очередь уже выполняется. Дождитесь результата во вкладке «Ядра».'
+    exit 0
+  fi
+  echo 'Занята другая очередь: первичная проверка не запущена.' >&2
+  exit 1
 fi
-payload=$(python3 -c 'import json,sys; print(json.dumps({"protocol":"all","host":sys.argv[1]}))' "$host")
+payload=$(python3 -c 'import json,sys; print(json.dumps({"protocol":"all","mode":"bootstrap","host":sys.argv[1]}))' "$host")
 result=$(authorization | curl --config - -sS --noproxy '*' --max-time 12 \
   -H 'Content-Type: application/json' --data "$payload" "$api")
 printf '%s' "$result" | python3 -c '
@@ -32,6 +36,6 @@ import json, sys
 result = json.load(sys.stdin)
 if "items" not in result:
     sys.exit(result.get("error", "Не удалось запустить установку ядер"))
-print("Панель запустила установку: " + ", ".join(item["protocol"] for item in result["items"]))
-print("Ход работы доступен во вкладке «Ядра».")
+print("Панель приняла очередь первичной проверки: " + ", ".join(item["protocol"] for item in result["items"]))
+print("Фактические результаты смотрите во вкладке «Ядра».")
 '

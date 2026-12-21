@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import datetime as dt
+import errno
 import hmac
 import hashlib
 from http.cookies import SimpleCookie, CookieError
@@ -25,7 +26,7 @@ import urllib.request
 import uuid
 from http import HTTPStatus as HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from host_info import HostInfo
+from host_info import HostInfo, MANUAL_CORES, bootstrap_decision
 
 INSTALLABLE_CORES = ("RoVS", "ToTS", "MRTT")
 PROTOCOLS = ("RoVS", "CSQTTR", "ToTS", "Jorey")
@@ -58,7 +59,8 @@ def text(value, field, limit=200):
 
 
 def day(value):
-    if value in ("0", 0):
+    # An explicit integer/string zero is unlimited; JSON false and 0.0 are not.
+    if value == "0" or (type(value) is int and value == 0):
         return 0
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         bad("Дата должна быть в формате ГГГГ-ММ-ДД или 0")
@@ -280,6 +282,7 @@ def initialize(path):
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL);
         CREATE TABLE IF NOT EXISTS settings (protocol TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS first_bind (id INTEGER PRIMARY KEY CHECK(id=1), port INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS provider_presets (
           id TEXT PRIMARY KEY, protocol TEXT NOT NULL, label TEXT NOT NULL,
           data TEXT NOT NULL, UNIQUE(protocol, label)
@@ -289,6 +292,15 @@ def initialize(path):
           group_id TEXT REFERENCES groups(id), expiry INTEGER NOT NULL,
           link TEXT NOT NULL, upstream_id TEXT NOT NULL, upstream_expiry TEXT NOT NULL,
           created INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS feeds (
+          id TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+          expiry INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS feed_members (
+          feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+          config_id TEXT NOT NULL REFERENCES configs(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL, PRIMARY KEY(feed_id,config_id)
         );
         CREATE TABLE IF NOT EXISTS traffic_quotas (
           config_id TEXT PRIMARY KEY REFERENCES configs(id),
@@ -302,10 +314,77 @@ def setting(db, protocol):
     return json.loads(row["data"]) if row else {}
 
 
-def configure_installed_core(database, protocol, detected):
+OWNER_FIELDS = {
+    "RoVS": ("url", "token", "host", "port", "caPem"),
+    "CSQTTR": ("url", "token", "host", "port", "caPem"),
+    "ToTS": ("url", "token", "provider"),
+    "Jorey": ("url", "token", "wss", "https", "tlsName", "caPem"),
+}
+
+
+def save_owner_settings(db, protocol, data):
+    if protocol not in OWNER_FIELDS or not data or not set(data) <= set(OWNER_FIELDS[protocol]):
+        bad("Ожидаются параметры вашей службы управления, а не файлы, сессии или реквизиты провайдера")
+    if any(not isinstance(value, str) for value in data.values()):
+        bad("Параметры должны быть строками")
+    db.execute("BEGIN IMMEDIATE")
+    old = setting(db, protocol)
+    endpoint = data.get("url", old.get("url", "")).strip()
+    if old.get("url") and endpoint != old["url"]:
+        bad("В начальной настройке нельзя менять адрес существующего API")
+    # No contact with the address is made here; require TLS for non-loopback APIs.
+    try:
+        target = url.urlsplit(endpoint)
+        local = target.hostname == "localhost" or ipaddress.ip_address(target.hostname or "").is_loopback
+    except ValueError:
+        local = False
+    if not (endpoint.startswith("https://") or (endpoint.startswith("http://") and local)):
+        bad("Для API используйте HTTPS или локальный HTTP через loopback")
+    merged = {**old, **data}
+    if protocol == "ToTS":
+        if merged.get("provider", "") not in TOTS_PROVIDERS:
+            bad("Укажите тип уже настроенного вами провайдера")
+        merged.setdefault("providerData", {})
+    clean = normalized_settings(protocol, merged, old)
+    db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (protocol, json.dumps({**old, **clean})))
+    return {"saved": True, "management": "not_probed"}
+
+
+def assess_bootstrap(database, protocol, host):
+    # Read each time in the worker, using its own connection. Never send saved
+    # credentials to a helper, connect to previous URLs, or repeat setup blindly.
+    with contextlib.closing(connect(database)) as db:
+        row = db.execute("SELECT data FROM settings WHERE protocol=?", (protocol,)).fetchone()
+        record = json.loads(row["data"]) if row else {}
+        has_settings = "absent" if row is None else "incomplete"
+        if row is not None and isinstance(record, dict):
+            required = OWNER_FIELDS.get(protocol, ("url", "token"))
+            # Never inspect provider sessions or connect to management endpoints.
+            public_fields = {key: record.get(key, "") for key in required}
+            try:
+                if protocol in OWNER_FIELDS:
+                    if protocol == "ToTS":
+                        if public_fields["provider"] not in TOTS_PROVIDERS:
+                            raise ValueError()
+                        public_fields["providerData"] = {}
+                    normalized_settings(protocol, public_fields, {})
+                else:
+                    endpoint = url.urlsplit(public_fields["url"])
+                    if (endpoint.scheme not in ("http", "https") or not endpoint.hostname or
+                            not isinstance(public_fields["token"], str) or not public_fields["token"].strip()):
+                        raise ValueError()
+                has_settings = "credentials"
+            except (PanelError, ValueError, TypeError, AttributeError):
+                pass
+    return bootstrap_decision(protocol, has_settings, host)
+
+
+def configure_installed_core(database, protocol, detected, *, preserve_existing=False):
     if not detected:
         raise ValueError("Ядро запущено, но реквизиты управления не найдены")
     with contextlib.closing(connect(database)) as db, db:
+        if preserve_existing and db.execute("SELECT 1 FROM settings WHERE protocol=?", (protocol,)).fetchone():
+            raise ValueError("Настройки изменились. Сохраняем существующую запись.")
         # Keep the operator's provider data and per-core defaults.
         saved = {**setting(db, protocol), **detected}
         if protocol == "ToTS":
@@ -339,7 +418,15 @@ def configure_installed_core(database, protocol, detected):
                 with error:
                     if error.code != HTTP.BAD_REQUEST or b"password too short" not in error.read(256):
                         raise ValueError("API ToTS не подтвердил настройки управления") from error
-        db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (protocol, json.dumps(saved)))
+        if preserve_existing:
+            # Operator may edit settings while the upstream acknowledgement is in flight.
+            # Existing records always win in bootstrap; do not overwrite or delete them.
+            inserted = db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(protocol) DO NOTHING",
+                                  (protocol, json.dumps(saved)))
+            if inserted.rowcount != 1:
+                raise ValueError("Настройки изменились. Сохраняем существующую запись.")
+        else:
+            db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (protocol, json.dumps(saved)))
 
 
 def client_fields(db, body):
@@ -456,6 +543,130 @@ def start_quota_monitor(server):
             except (PanelError, sqlite3.Error):
                 continue
     threading.Thread(target=run, daemon=True, name="rovs-quotas").start()
+
+
+def feed_status(row, now):
+    if row["revoked"]:
+        return "revoked"
+    return "expired" if row["expiry"] and row["expiry"] <= now else "active"
+
+
+def feed_profiles(db, selected):
+    if not isinstance(selected, list) or not 1 <= len(selected) <= 64 or not all(
+        isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{32}", key) for key in selected
+    ) or len(set(selected)) != len(selected):
+        bad("Выберите от 1 до 64 разных профилей")
+    slots = ",".join("?" for _ in selected)
+    rows = db.execute(f"""SELECT c.*, q.reached AS paused FROM configs c
+        LEFT JOIN traffic_quotas q ON q.config_id = c.id WHERE c.id IN ({slots})""", selected)
+    return {r["id"]: r for r in rows}
+
+
+def effective_expiry(row, expiry=0):
+    dates = [n for n in (row["expiry"], expiry) if n]
+    if row["upstream_expiry"]:
+        try:
+            until = dt.datetime.fromisoformat(row["upstream_expiry"].replace("Z", "+00:00"))
+            if until.tzinfo is None:
+                return -1
+            dates.append(int(until.timestamp()))
+        except (ValueError, OverflowError, TypeError, OSError):
+            return -1  # Unknown deadline: do not hand out this profile.
+    return min(dates, default=0)
+
+
+def make_feed(name, expiry, rows, now):
+    configs = []
+    for row in rows:
+        end = effective_expiry(row, expiry)
+        if not row["paused"] and (not end or end > now):
+            configs.append({"name": row["name"], "protocol": row["protocol"],
+                            "config": row["link"], "expires": str(end)})
+    return {"hoster": name, "configs": configs}
+
+
+def feed_api(db, path, method, get_body, public_url):
+    now = int(NOW().timestamp())
+    if path == "/api/subscriptions" and method == "GET":
+        rows = db.execute("SELECT id, name, expiry, revoked FROM feeds ORDER BY created DESC, id")
+        items = []
+        for row in rows:
+            keys = db.execute("SELECT config_id FROM feed_members WHERE feed_id=? ORDER BY position", (row["id"],))
+            items.append({"id": row["id"], "name": row["name"], "expiry": row["expiry"],
+                          "status": feed_status(row, now), "config_ids": [v[0] for v in keys]})
+        return HTTP.OK, {"subscriptions": items}
+
+    match = re.fullmatch(r"/api/subscriptions/([0-9a-f]{32})(/revoke)?", path)
+    creating = path == "/api/subscriptions" and method == "POST"
+    if not creating and not (match and (
+        (method == "POST" and match[2]) or (method == "PUT" and not match[2])
+    )):
+        raise PanelError(HTTP.NOT_FOUND, "Метод API не найден")
+    data = get_body()
+    identity = uuid.uuid4().hex if creating else match[1]
+    db.execute("BEGIN IMMEDIATE")
+    if not creating:
+        row = db.execute("SELECT * FROM feeds WHERE id=?", (identity,)).fetchone()
+        if row is None:
+            raise PanelError(HTTP.NOT_FOUND, "Подписка не найдена")
+        if match[2]:
+            db.execute("UPDATE feeds SET revoked=1 WHERE id=?", (identity,))
+            return HTTP.OK, {"id": identity, "status": "revoked"}
+        if feed_status(row, now) != "active":
+            raise PanelError(HTTP.CONFLICT, "Создайте новую подписку вместо неактивной")
+    name = text(data.get("name"), "Название подписки", 80)
+    expiry = day(data.get("expiry"))
+    selected = data.get("config_ids")
+    rows = feed_profiles(db, selected)
+    if len(rows) != len(selected):
+        bad("Выбранный профиль не найден")
+    payload = make_feed(name, expiry, (rows[key] for key in selected), now)
+    if len(payload["configs"]) != len(selected):
+        bad("Выбранный профиль истёк или приостановлен")
+    if len(json.dumps(payload, ensure_ascii=False).encode()) > 2 * 1024 ** 2:
+        bad("Клиент принимает до 2 МиБ. Выберите меньше профилей")
+    response = {"id": identity}
+    if creating:
+        token = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        db.execute("INSERT INTO feeds(id, digest, name, expiry, created) VALUES (?, ?, ?, ?, ?)",
+                   (identity, digest, name, expiry, now))
+        response["path"] = "/config/feed/" + token  # Only this response contains the bearer URL.
+        # The admin might be on an SSH tunnel. Never infer the public endpoint
+        # from Host or X-Forwarded-Host: use only the operator's configured origin.
+        try:
+            origin = url.urlsplit(public_url)
+            if (origin.scheme == "https" and origin.hostname and origin.username is None
+                    and origin.password is None and not origin.query and not origin.fragment
+                    and origin.path in ("", "/") and (origin.port is None or origin.port > 0)):
+                response["url"] = url.urlunsplit(("https", origin.netloc, response["path"], "", ""))
+        except ValueError:
+            pass
+    else:
+        db.execute("UPDATE feeds SET name=?, expiry=? WHERE id=?", (name, expiry, identity))
+        db.execute("DELETE FROM feed_members WHERE feed_id=?", (identity,))
+    db.executemany("INSERT INTO feed_members(feed_id,config_id,position) VALUES (?,?,?)",
+                   ((identity, key, i) for i, key in enumerate(selected)))
+    return (HTTP.CREATED if creating else HTTP.OK), response
+
+
+def read_feed(db, path):
+    match = re.fullmatch(r"/config/feed/([A-Za-z0-9_-]{43})", path)
+    digest = hashlib.sha256(match[1].encode("ascii")).hexdigest() if match else None
+    now = int(NOW().timestamp())
+    db.execute("BEGIN")  # Membership, revocation and payload come from one snapshot.
+    row = db.execute("SELECT * FROM feeds WHERE digest=?", (digest,)).fetchone()
+    if row is None or feed_status(row, now) != "active":
+        raise PanelError(HTTP.NOT_FOUND, "Подписка недоступна")
+    rows = db.execute("""SELECT c.*, q.reached AS paused FROM feed_members m
+        JOIN configs c ON c.id=m.config_id LEFT JOIN traffic_quotas q ON q.config_id=c.id
+        WHERE m.feed_id=? ORDER BY m.position""", (row["id"],))
+    result = make_feed(row["name"], row["expiry"], rows, now)
+    if not result["configs"]:
+        raise PanelError(HTTP.GONE, "В подписке нет действующих профилей")
+    if len(json.dumps(result, ensure_ascii=False).encode()) > 2 * 1024 ** 2:
+        raise PanelError(HTTP.CONFLICT, "Подписка превышает лимит клиента")
+    return result
 
 
 def page(title, content):
@@ -582,6 +793,10 @@ class Handler(BaseHTTPRequestHandler):
                 with contextlib.closing(connect(self.server.database)) as db, db:
                     status, payload = self.api(db, path, method)
                 return self.send(status, payload)
+            if path.startswith("/config/feed/") and method == "GET":
+                with contextlib.closing(connect(self.server.database)) as db:
+                    payload = read_feed(db, path)
+                return self.send(HTTP.OK, payload)
             if path.startswith("/config/") and method == "GET":
                 return self.subscription(path)
             if method == "GET":
@@ -592,7 +807,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(HTTP.OK, file.read_bytes(), content_type or mimetypes.guess_type(file)[0] or "application/octet-stream")
             raise PanelError(HTTP.NOT_FOUND, "Страница не найдена")
         except PanelError as error:
-            if path.startswith("/config/"):
+            if path.startswith("/config/") and not path.startswith("/config/feed/"):
                 return self.send(error.status, page("Подписка", "<h1>" + html.escape(str(error)) + "</h1>"), "text/html; charset=utf-8")
             return self.send(error.status, {"error": str(error)})
         except sqlite3.IntegrityError:
@@ -604,6 +819,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTP.INTERNAL_SERVER_ERROR, {"error": "Внутренняя ошибка панели"})
 
     def api(self, db, path, method):
+        if path == "/api/subscriptions" or path.startswith("/api/subscriptions/"):
+            return feed_api(db, path, method, self.json_body, self.server.public_url)
         if path == "/api/metrics" and method == "GET":
             return HTTP.OK, self.server.host.metrics()
         if path == "/api/logs" and method == "GET":
@@ -635,6 +852,10 @@ class Handler(BaseHTTPRequestHandler):
                 return HTTP.OK, self.server.host.action("swap", str(size))
             except (ValueError, OSError) as error:
                 bad(str(error))
+        if path == "/api/host/bootstrap-status" and method == "GET":
+            return HTTP.OK, self.server.host.public_bootstrap_status()
+        if path.startswith("/api/host/bootstrap-settings/") and method == "PUT":
+            return HTTP.OK, save_owner_settings(db, path.removeprefix("/api/host/bootstrap-settings/"), self.json_body())
         if path == "/api/host/install" and method == "GET":
             return HTTP.OK, self.server.host.core_status()
         if path == "/api/host/install" and method == "POST":
@@ -642,7 +863,14 @@ class Handler(BaseHTTPRequestHandler):
             protocol = body.get("protocol")
             if protocol != "all" and protocol not in INSTALLABLE_CORES:
                 bad("Для этого ядра штатная автоматическая установка пока недоступна")
-            host = body.get("host")
+            mode = body.get("mode", "install")
+            if mode not in ("install", "bootstrap"):
+                bad("Недопустимый режим установки")
+            host = body.get("host", "")
+            if not isinstance(host, str):
+                bad("IPv4 VPS должен быть строкой")
+            host = host.strip()
+            explicit_host = bool(host)
             try:
                 if not host:
                     name = url.urlsplit(self.server.public_url).hostname
@@ -651,12 +879,21 @@ class Handler(BaseHTTPRequestHandler):
                     host = socket.gethostbyname(name)
                 host = str(ipaddress.IPv4Address(host))
             except (ValueError, OSError, TypeError):
-                bad("Не удалось определить IPv4 VPS. Укажите адрес вручную.")
+                if mode != "bootstrap" or explicit_host:
+                    bad("Не удалось определить IPv4 VPS. Укажите адрес вручную.")
+                host = ""
             protocols = INSTALLABLE_CORES if protocol == "all" else (protocol,)
+            bootstrap = None
+            if mode == "bootstrap":
+                if protocol == "all":
+                    protocols = (*protocols, *MANUAL_CORES)
+                bootstrap = lambda name, addr: assess_bootstrap(self.server.database, name, addr)
             try:
                 self.server.host.start_cores(
                     protocols, host,
-                    lambda name, config: configure_installed_core(self.server.database, name, config),
+                    lambda name, config: configure_installed_core(self.server.database, name, config,
+                                                                   preserve_existing=(mode == "bootstrap")),
+                    bootstrap=bootstrap,
                 )
             except ValueError as error:
                 bad(str(error))
@@ -773,9 +1010,14 @@ class Handler(BaseHTTPRequestHandler):
         """), "text/html; charset=utf-8")
 
 
+class IPv6PanelServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def create_server(address, database, web, token, public_url=""):
     initialize(database)
-    server = ThreadingHTTPServer(address, Handler)
+    http_type = IPv6PanelServer if ":" in address[0] else ThreadingHTTPServer
+    server = http_type(address, Handler)
     server.authorization = ("Bearer " + token).encode()
     login_hash = os.getenv("PANEL_LOGIN_HASH", "")
     server.login_hash = login_hash if re.fullmatch(r"[0-9a-f]{32}:[0-9a-f]{64}", login_hash) else ""
@@ -791,12 +1033,84 @@ def create_server(address, database, web, token, public_url=""):
     return server
 
 
+def check_peer_loopback_family(bind, port):
+    family, host = ((socket.AF_INET6, "::1") if bind == "127.0.0.1" else (socket.AF_INET, "127.0.0.1"))
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as peer:
+            if family == socket.AF_INET6:
+                peer.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            peer.bind((host, port))
+    except OSError as err:
+        if family != socket.AF_INET6 or err.errno not in (
+                errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
+            raise
+
+
+def bind_panel(bind, explicit_port, automatic, database, web, token, public_url="", *, preferred=8080):
+    def pinned(port, check_other_family=False):
+        result = create_server((bind, port), database, web, token, public_url)
+        if check_other_family:
+            try:
+                check_peer_loopback_family(bind, result.server_port)
+            except Exception:
+                result.server_close()
+                raise
+        return result
+
+    # Manual/container deployments and already-pinned ports never silently move.
+    if explicit_port or not automatic:
+        port = int(explicit_port) if explicit_port else preferred
+        if not 1 <= port <= 65535:
+            raise ValueError("Недопустимый порт панели")
+        return pinned(port, automatic and bind in ("127.0.0.1", "::1"))
+    if bind not in ("127.0.0.1", "::1"):
+        raise ValueError("Автоподбор поддерживается только на loopback")
+    initialize(database)
+    with contextlib.closing(connect(database)) as db:
+        row = db.execute("SELECT port FROM first_bind WHERE id=1").fetchone()
+    if row:
+        # Even if the installer stopped before recording PANEL_PORT, the first
+        # listener's actual port remains pinned on subsequent process restarts.
+        return pinned(row["port"], True)
+    for candidate in (preferred, *([0] * 16)):
+        server = None
+        try:
+            # This is the actual listening socket; do not close it and rebind a
+            # previously guessed port. Fallback uses a kernel-assigned port.
+            server = create_server((bind, candidate), database, web, token, public_url)
+            actual = server.server_port
+            check_peer_loopback_family(bind, actual)
+            with contextlib.closing(connect(database)) as db, db:
+                if db.execute("INSERT INTO first_bind VALUES (1,?) ON CONFLICT(id) DO NOTHING",
+                              (actual,)).rowcount != 1:
+                    raise RuntimeError("Другая копия панели уже выбрала порт")
+            return server
+        except Exception as err:
+            if server is not None:
+                server.server_close()
+            if isinstance(err, OSError) and err.errno == errno.EADDRINUSE:
+                continue
+            raise
+    raise OSError(errno.EADDRINUSE, "Нет свободного локального порта панели")
+
+
+def systemd_ready(port):
+    target = os.environ.get("NOTIFY_SOCKET")
+    if target:
+        address = (chr(0) + target[1:]) if target.startswith("@") else target
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.connect(address)
+            sender.sendall(f"READY=1\nSTATUS=LaLuneHTTP {port}".encode("ascii"))
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     token = os.environ.get("PANEL_TOKEN", "")
     if len(token) < 24:
         raise SystemExit("PANEL_TOKEN must be at least 24 characters")
-    server = create_server((os.environ.get("PANEL_BIND", "0.0.0.0"), int(os.environ.get("PANEL_PORT", "8080"))), os.environ.get("PANEL_DATABASE", "/data/panel.sqlite3"),
-                           os.environ.get("PANEL_WEB", "/app/web"), token, os.environ.get("PANEL_PUBLIC_URL", ""))
+    server = bind_panel(os.environ.get("PANEL_BIND", "0.0.0.0"), os.environ.get("PANEL_PORT"),
+                        os.environ.get("PANEL_PORT_AUTO") == "1", os.environ.get("PANEL_DATABASE", "/data/panel.sqlite3"),
+                        os.environ.get("PANEL_WEB", "/app/web"), token, os.environ.get("PANEL_PUBLIC_URL", ""))
     start_quota_monitor(server)
+    systemd_ready(server.server_port)
     server.serve_forever()

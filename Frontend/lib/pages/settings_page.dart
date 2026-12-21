@@ -37,6 +37,7 @@ import '../widgets/openwrt_install_modal.dart';
 import '../widgets/server_install_dialog.dart';
 import '../api/server_ssh_install.dart';
 import '../widgets/server_ssh_dialog.dart';
+import '../widgets/panel_setup_report.dart';
 import '../state/server_install_job.dart';
 import '../widgets/saved_servers_dialog.dart';
 import '../state/saved_servers.dart';
@@ -545,6 +546,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   label: const Text('Сохранённые серверы'),
                 ),
               if (job.result case final result?) ServerInstallResultDetails(result: result),
+              if (job.panelSetup case final setup?) PanelSetupReport(snapshot: setup),
               if (job.error case final error?) Text(error),
             ],
           ),

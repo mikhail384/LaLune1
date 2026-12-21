@@ -48,7 +48,7 @@ class PanelTests(unittest.TestCase):
             host._install_cores(items, "192.0.2.1")
         self.assertEqual([call.args[1] for call in action.call_args_list], ["rovs", "tots", "mrtt"])
         result = host.core_status()
-        self.assertEqual(result["state"], "done")
+        self.assertEqual(result["state"], "partial")
         self.assertEqual([item["state"] for item in result["items"]], ["done", "error", "done"])
 
     def test_rovs_settings_are_verified_before_saving_and_keep_hashes(self):

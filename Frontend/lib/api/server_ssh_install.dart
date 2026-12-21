@@ -7,6 +7,8 @@ import 'dart:math';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
 
+import '../models/panel_setup.dart';
+
 enum SshServerProtocol {
   rovs('RoVS'),
   tots('ToTS'),
@@ -44,6 +46,7 @@ Future<ServerInstallResult> installServerOverSsh({
   required Future<bool> Function(String algorithm, String fingerprint)
   verifyHost,
   required void Function(String, int?) onProgress,
+  void Function(PanelSetupSnapshot)? onPanelSetup,
 }) async {
   if (InternetAddress.tryParse(host)?.type != InternetAddressType.IPv4 ||
       port < 1 ||
@@ -94,7 +97,16 @@ Future<ServerInstallResult> installServerOverSsh({
     var asset = (await rootBundle.loadString(
       'updater/${protocol.name}-server.sh',
     )).replaceAll('\r\n', '\n');
+    var statusHelper = '';
     if (protocol == SshServerProtocol.panel) {
+      final reader = (await rootBundle.loadString('updater/panel-status.py')).replaceAll('\r\n', '\n');
+      statusHelper = '''
+lalune_panel_status() {
+python3 - "\$1" <<'LALUNE_STATUS_PY'
+$reader
+LALUNE_STATUS_PY
+}
+''';
       final terminal = await rootBundle.loadString('updater/panel-terminal.sh');
       asset = asset.replaceFirst(
         '__TERMINAL_INSTALLER__',
@@ -116,6 +128,7 @@ main() {
 export ROVS_SSH_PORT=$port ROVS_PUBLIC_IP=$host LALUNE_HOST=$host
 export LALUNE_PANEL_PASSWORD=$panelPassword LALUNE_TUNNEL_PASSWORD=$tunnelPassword
 $panelSetup
+$statusHelper
 $https
 $asset
 }
@@ -132,6 +145,14 @@ main </dev/null
     var updated = false;
     var confirmed = false;
     void receive(String line) {
+      if (line.trimLeft().startsWith(panelStatusMarker)) {
+        if (protocol == SshServerProtocol.panel) {
+          onPanelSetup?.call(PanelSetupSnapshot.parse(line.trim()).withPanel(
+            panelSetupOrigin(panelPath, expectedHost: panelDomain ?? host),
+          ));
+        }
+        return; // Never pass a status marker (including unknown versions) to logs.
+      }
       final parts = line.trim().split('|');
       if (parts.first == 'LALUNE_PANEL') {
         if (parts.length == 4) {

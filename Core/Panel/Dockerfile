@@ -1,4 +1,4 @@
-FROM ghcr.io/cirruslabs/flutter:3.38.7 AS web
+FROM ghcr.io/cirruslabs/flutter:3.47.5 AS web
 WORKDIR /src
 COPY pubspec.yaml pubspec.lock ./
 RUN flutter pub get

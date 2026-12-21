@@ -2,14 +2,31 @@
 set -euo pipefail
 umask 077
 
-[ "$(id -u)" -eq 0 ] || { echo 'Запусти установщик через sudo.' >&2; exit 1; }
-command -v systemctl >/dev/null
 dir=$(cd -- "$(dirname -- "$0")" && pwd)
-web="$dir/build/web"
-[ -s "$web/main.dart.js" ] || { echo 'В пакете отсутствует собранный веб-интерфейс.' >&2; exit 1; }
-test -f "$dir/../../Frontend/updater/rovs-server.sh" || test -f "$dir/cores/rovs-server.sh"
 cores="$dir/cores"
 [ -d "$cores" ] || cores="$dir/../../Frontend/updater"
+# Verify all bundled wrappers BEFORE the first change to an existing installation.
+# These pins cover the release bundle, NOT artifacts downloaded by a wrapper.
+verify_core_bundle() (
+  cd -- "$cores" || exit 1
+  for f in rovs-server.sh tots-server.sh mrtt-server.sh; do
+    [ -f "$f" ] && [ ! -L "$f" ] || { echo "Повреждён комплект: $f" >&2; exit 1; }
+  done
+  sha256sum --strict --check - <<'CORE_SHA256'
+f9d83dca131c028c467790c470f2ebe8e34d71739f95a151864ae3a95902b934  rovs-server.sh
+c9a60f70f4b2159cf532a570775b72609b3c15571d993ca4c450d49290bf96dd  tots-server.sh
+e9084fdfd79d417f8a9fca23a09d5b5dcd35b0af00107c9afab0105928104ba5  mrtt-server.sh
+CORE_SHA256
+)
+if [ "${1:-}" = "--verify-core-bundle" ]; then
+  verify_core_bundle
+  exit
+fi
+[ "$(id -u)" -eq 0 ] || { echo 'Запусти установщик через sudo.' >&2; exit 1; }
+command -v systemctl >/dev/null
+web="$dir/build/web"
+[ -s "$web/main.dart.js" ] || { echo 'В пакете отсутствует собранный веб-интерфейс.' >&2; exit 1; }
+verify_core_bundle
 for cmd in python3 sudo visudo openssl curl; do command -v "$cmd" >/dev/null || { echo "Установи $cmd." >&2; exit 1; }; done
 app=/opt/lalune-panel
 install -d -m 755 "$app" "$app/web" /usr/local/libexec/lalune-panel
@@ -37,7 +54,7 @@ python3 -m venv "$app/venv"
 chmod -R a+rX "$app/venv"
 envfile=/etc/lalune-panel/server.env
 if [ ! -e "$envfile" ]; then
-  printf 'PANEL_TOKEN=%s\n' "$(openssl rand -hex 32)" > "$envfile"
+  printf 'PANEL_TOKEN=%s\nPANEL_PORT_AUTO=1\n' "$(openssl rand -hex 32)" > "$envfile"
 fi
 sudoers=$(mktemp)
 trap 'rm -f -- "$sudoers"' EXIT
@@ -50,6 +67,9 @@ Description=LaLune Panel
 After=network-online.target
 
 [Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=45
 User=lalune-panel
 WorkingDirectory=/opt/lalune-panel
 Environment=PANEL_BIND=127.0.0.1 PANEL_HOST_CONTROL=1 PANEL_DATABASE=/var/lib/lalune-panel/data/panel.sqlite3 PANEL_WEB=/opt/lalune-panel/web
@@ -66,6 +86,17 @@ systemctl enable lalune-panel.service
 systemctl restart lalune-panel.service
 systemctl is-active --quiet lalune-panel.service
 port=$(sed -n 's/^PANEL_PORT=//p' "$envfile")
+if [ -z "$port" ] && grep -qx 'PANEL_PORT_AUTO=1' "$envfile"; then
+  status=$(systemctl show lalune-panel.service -p StatusText --value)
+  if [[ "$status" =~ ^LaLuneHTTP[[:space:]]([1-9][0-9]{0,4})$ ]]; then
+    port=${BASH_REMATCH[1]}
+  else
+    echo 'Служба не подтвердила порт панели. Автоустановка остановлена.' >&2
+    exit 1
+  fi
+  (( port <= 65535 )) || { echo 'Служба вернула недопустимый порт.' >&2; exit 1; }
+  printf 'PANEL_PORT=%s\n' "$port" >> "$envfile"
+fi
 echo "LaLune Panel: http://127.0.0.1:${port:-8080}"
 if [ -f /etc/nginx/conf.d/lalune-panel.conf ] && grep -q '^PANEL_PUBLIC_URL=https://' "$envfile"; then
   ssh_port=$(/usr/sbin/sshd -T 2>/dev/null | awk '$1 == "port" { print $2; exit }') || ssh_port=22

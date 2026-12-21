@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/server_ssh_install.dart';
+import '../models/panel_setup.dart';
 import 'saved_servers.dart';
 
 class ServerInstallState {
@@ -19,6 +20,7 @@ class ServerInstallState {
     this.result,
     this.error,
     this.logs = const [],
+    this.panelSetup,
   });
 
   final bool running;
@@ -26,6 +28,7 @@ class ServerInstallState {
   final String status;
   final ServerInstallResult? result;
   final String? error;
+  final PanelSetupSnapshot? panelSetup;
   final List<String> logs;
 }
 
@@ -85,6 +88,7 @@ class ServerInstallJob extends StateNotifier<ServerInstallState> {
         result: result,
         error: saveError,
         logs: state.logs,
+        panelSetup: state.panelSetup,
       );
       return result;
     } catch (error) {
@@ -109,6 +113,7 @@ class ServerInstallJob extends StateNotifier<ServerInstallState> {
         status: 'Ошибка установки',
         error: message,
         logs: state.logs,
+        panelSetup: state.panelSetup,
       );
       return null;
     } finally {
@@ -131,6 +136,7 @@ class ServerInstallJob extends StateNotifier<ServerInstallState> {
       percent: next,
       status: percent == null ? previous.status : message,
       logs: logs,
+      panelSetup: previous.panelSetup,
     );
     if (_android && percent != null && next != previous.percent) {
       unawaited(_notification('updateServerInstallForeground'));
@@ -150,6 +156,12 @@ class ServerInstallJob extends StateNotifier<ServerInstallState> {
     }
   }
 
+  void updatePanelSetup(PanelSetupSnapshot snapshot) {
+    if (!state.running) return;
+    state = ServerInstallState(running: true, percent: state.percent,
+      status: state.status, logs: state.logs, panelSetup: snapshot);
+  }
+
   void clearLogs() {
     state = ServerInstallState(
       running: state.running,
@@ -157,6 +169,7 @@ class ServerInstallJob extends StateNotifier<ServerInstallState> {
       status: state.status,
       error: state.error,
       result: state.result,
+      panelSetup: state.panelSetup,
     );
   }
 }

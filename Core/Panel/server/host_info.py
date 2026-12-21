@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from collections import deque
 from pathlib import Path
 import shutil
@@ -11,6 +12,165 @@ import threading
 import time
 
 import psutil
+
+
+# Only these root-helper diagnostics are intended for the API. Do not copy
+# arbitrary stderr: other helpers/libraries may include credentials there.
+INSTALL_DIAGNOSTICS = frozenset({
+    "Другое ядро уже устанавливается",
+    "MRTT доступен для AMD64 и ARM64.",
+    "Для MRTT нужен доступный /dev/net/tun.",
+    "Для MRTT нужны пакеты iproute2 и iptables.",
+    "Интерфейс mrttraw0 уже занят другой установкой MRTT.",
+    "MRTT уже установлен отдельной службой. Сохраняем её и её конфигурацию.",
+    "У управляемого MRTT отсутствует файл учётных данных.",
+    "Не найден свободный порт для MRTT",
+    "MRTT не подтвердил запуск локального API.",
+})
+
+
+# System units known to the bundled installers. For MRTT the second unit
+# is an independently managed installation and must not be overwritten.
+LOCAL_UNITS = {"RoVS": ("rovs.service", "rovs25.service"),
+               "ToTS": ("tots-server.service",),
+               "MRTT": ("lalune-mrtt.service", "mrtt.service")}
+LOCAL_MARKERS = {"RoVS": ("/etc/rovs", "/etc/rovs25"),
+                 "ToTS": ("/etc/tots",),
+                 "MRTT": ("/var/lib/lalune-mrtt", "/opt/lalune-mrtt")}
+
+
+def local_marker_state(protocol):
+    # lstat known package paths only; do not follow links or inspect contents.
+    for path in LOCAL_MARKERS[protocol]:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return "unknown"
+        return "present"
+    return "absent"
+
+
+MANUAL_CORES = ("CSQTTR", "Jorey", "CSQTT", "qWDTT", "MDTT", "Soar")
+MANUAL_NOTES = {
+    "CSQTTR": "Укажите адрес API и реквизиты существующей службы.",
+    "Jorey": "Укажите существующий API, токен, адреса и доверенный сертификат.",
+    "CSQTT": "Нет комплектного установщика для этой версии CSQTT.",
+    "qWDTT": "В панели нет комплектного установщика для WDTToR / WDTT.",
+    "MDTT": "Отдельного штатного серверного установщика MDTT в комплекте нет.",
+    "Soar": "Нужны служба администратора и её параметры: зона, публичный ключ, резолверы.",
+}
+
+
+def local_unit_state(unit):
+    """Read systemd metadata only: no sudo, network, discovery or service changes."""
+    if not isinstance(unit, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@:-]{0,100}\.service", unit):
+        return "unknown"
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState,ActiveState", "--", unit],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        fields = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unknown"
+    load, active = fields.get("LoadState"), fields.get("ActiveState")
+    if load == "not-found" and active == "inactive" and proc.returncode in (0, 4):
+        return "absent"
+    if proc.returncode == 0 and load == "loaded":
+        return "active" if active == "active" else "present"
+    return "unknown"
+
+
+def core_port_capacity(protocol):
+    # Read-only *negative* preflight. Existing wrappers, not the panel, choose and
+    # bind their own ports. Do not reserve them, modify a service or log sockets.
+    tcp, udp = set(), set()
+    for name in ("tcp", "tcp6", "udp", "udp6"):
+        try:
+            with open("/proc/net/" + name, encoding="ascii") as table:
+                next(table)
+                for line in table:
+                    columns = line.split()
+                    if name.startswith("udp") or columns[3] == "0A":  # TCP LISTEN
+                        port = int(columns[1].rsplit(":", 1)[1], 16)
+                        (tcp if name.startswith("tcp") else udp).add(port)
+        except FileNotFoundError:
+            if name.endswith("6"):
+                continue  # kernel without IPv6
+            return "unknown"
+        except (OSError, ValueError, UnicodeError, IndexError, StopIteration):
+            return "unknown"
+    if protocol == "RoVS":
+        enough = any(p not in udp and p+2 not in tcp for p in (46000, *range(46100, 46297, 4)))
+    elif protocol == "ToTS":
+        rtc = next((p for p in range(7800, 7850) if p not in tcp and p not in udp), None)
+        enough = (rtc is not None and any(p not in tcp for p in range(9080, 9130)) and
+                  any(p != rtc and p not in tcp and p not in udp for p in range(7801, 7851)))
+    elif protocol == "MRTT":
+        enough = (any(p not in tcp and p not in udp for p in range(56000, 56050)) and
+                  any(p not in tcp for p in range(56100, 56150)))
+    else:
+        return "unknown"
+    return "available" if enough else "conflict"
+
+
+def bootstrap_decision(protocol, has_settings, host):
+    """Return display-only state, or None to permit the existing installer."""
+    if protocol in MANUAL_NOTES:
+        note = MANUAL_NOTES[protocol]
+        observed = "not_checked"
+        if protocol == "Soar":
+            unit = os.environ.get("PANEL_SOAR_SYSTEMD_UNIT", "")
+            observed = local_unit_state(unit) if unit else "not_specified"
+            note = {
+                "not_specified": "Локальная служба не указана. ",
+                "active": "Указанная локальная служба активна; поток и параметры не проверены. ",
+                "present": "Указанная служба установлена, но не активна. ",
+                "absent": "Указанная служба не найдена. ",
+                "unknown": "Не удалось проверить указанную службу. ",
+            }[observed] + note
+            # This is an operator declaration, not a DNS query or ownership proof.
+            zone = os.environ.get("PANEL_SOAR_ZONE", "").rstrip(".")
+            valid_zone = (0 < len(zone) <= 253 and "." in zone and all(
+                re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                for label in zone.split(".")))
+            note += (" Зона заявлена администратором; DNS не проверялся." if valid_zone else
+                     " Допустимая зона не заявлена; DNS не проверялся.")
+        elif protocol in ("CSQTTR", "Jorey") and has_settings == "credentials":
+            return {"state": "retained", "service": observed, "management": "not_probed",
+                    "note": "Сохранённые реквизиты не изменены; связь с API не проверялась."}
+        return {"state": "needs_setup", "service": observed, "management": "not_probed", "note": note}
+    units = LOCAL_UNITS.get(protocol)
+    if units is None:
+        return {"state": "needs_setup", "note": "Нет штатного установщика; никаких действий."}
+    states = [local_unit_state(unit) for unit in units]
+    if "unknown" in states or sum(state != "absent" for state in states) > 1:
+        return {"state": "needs_setup", "service": "unknown", "management": "not_probed",
+                "note": "Неоднозначное состояние systemd. Установщик не запускался."}
+    if "active" in states or "present" in states:
+        active = "active" in states
+        return {"state": "retained" if active and has_settings == "credentials" else "needs_setup",
+                "service": "active" if active else "present", "management": "not_probed",
+                "note": ("Служба активна. " if active else "Служба установлена, но не активна. ")
+                        + ("Настройки API сохранены, связь не проверялась." if has_settings == "credentials"
+                           else "Проверьте реквизиты управления. Повторной установки не было.")}
+    if has_settings != "absent":
+        return {"state": "needs_setup", "service": "absent", "management": "not_probed",
+                "note": "Есть прежние настройки. Новая служба не создана; проверьте прежний адрес."}
+    if local_marker_state(protocol) != "absent":
+        return {"state": "needs_setup", "service": "absent", "management": "not_probed",
+                "note": "Прежняя установка найдена либо недоступна для проверки. Файлы не изменены."}
+    if not host:
+        return {"state": "needs_setup", "service": "absent",
+                "note": "Не указан IPv4 VPS. После его выбора повторите проверку."}
+    ports = core_port_capacity(protocol)
+    if ports != "available":
+        return {"state": "needs_setup", "service": "absent", "management": "not_probed",
+                "note": ("Штатный диапазон портов занят; чужие службы не изменены." if ports == "conflict"
+                         else "Не удалось проверить локальные порты; установщик не запускался.")}
+    return None
 
 
 class HostInfo:
@@ -81,43 +241,108 @@ class HostInfo:
                 return {"state": "idle", "items": []}
             return {**self.core_job, "items": [dict(item) for item in self.core_job["items"]]}
 
-    def start_cores(self, protocols, host, configure=None):
+    def public_bootstrap_status(self):
+        # Mobile SSH handoff must never serialize arbitrary helper results, notes,
+        # addresses, credentials or exception strings to the installing client.
+        job = self.core_status()
+        if job.get("mode") != "bootstrap":
+            return {"schema": 1, "mode": "bootstrap", "state": "idle", "items": []}
+        states = {"queued", "running", "done", "partial", "error", "needs_setup", "unconfigured", "retained"}
+        services = {"active", "present", "absent", "unknown", "not_checked", "not_specified"}
+        items = []
+        for raw in job["items"]:
+            name = raw.get("protocol")
+            if name not in (*LOCAL_UNITS, *MANUAL_CORES):
+                continue
+            state = raw.get("state")
+            item = {"protocol": name, "state": state if state in states else "needs_setup"}
+            if raw.get("service") in services:
+                item["service"] = raw["service"]
+            elif state in ("done", "unconfigured"):
+                item["service"] = "not_checked"
+            item["management"] = ("confirmed" if state == "done" and
+                                  (raw.get("result") or {}).get("configured") is True else "not_probed")
+            items.append(item)
+        return {"schema": 1, "mode": "bootstrap", "state": job["state"] if job["state"] in states else "needs_setup",
+                "items": items}
+
+    def start_cores(self, protocols, host, configure=None, bootstrap=None):
         if not self.admin:
             raise ValueError("Требуется установка панели на Linux через systemd")
         with self.lock:
             if self.core_job and self.core_job["state"] == "running":
                 raise ValueError("Установка ядер уже запущена")
             items = [{"protocol": protocol, "state": "queued"} for protocol in protocols]
-            self.core_job = {"state": "running", "items": items}
-        threading.Thread(target=self._install_cores, args=(items, host, configure), daemon=True).start()
+            self.core_job = {"state": "running", "items": items,
+                             "mode": "bootstrap" if bootstrap is not None else "install"}
+        try:
+            threading.Thread(target=self._install_cores, args=(items, host, configure, bootstrap), daemon=True).start()
+        except RuntimeError as error:
+            with self.lock:
+                for item in items:
+                    item.update(state="error", error="Не удалось запустить очередь")
+                self.core_job["state"] = "error"
+            raise ValueError("Не удалось запустить очередь") from error
 
-    def _install_cores(self, items, host, configure=None):
+    def _install_cores(self, items, host, configure=None, bootstrap=None):
         for item in items:
             protocol = item["protocol"]
             with self.lock:
                 item["state"] = "running"
+            if bootstrap is not None:
+                try:
+                    decision = bootstrap(protocol, host)
+                except Exception:
+                    decision = {"state": "needs_setup", "note": "Не удалось проверить локальное состояние. Изменений нет."}
+                if decision is not None:
+                    with self.lock:
+                        item.update(decision)
+                    continue
             self.log(f"Установка ядра {protocol}")
             try:
-                result = self.action("install", protocol.lower(), host)
-            except (ValueError, OSError, subprocess.SubprocessError) as error:
-                with self.lock:
-                    item.update(state="error", error=str(error))
-                self.log(f"Не удалось установить {protocol}")
-            else:
-                detected = result.pop("management", None)
+                reply = self.action("install", protocol.lower(), host)
+                if (not isinstance(reply, dict) or reply.get("ok") is not True
+                        or reply.get("protocol", protocol.lower()) != protocol.lower()):
+                    raise ValueError("Некорректный результат установщика")
+                # Only expose fields already used by the authenticated admin UI.
+                # Never store the management object (including its token) in job history.
+                result = {"ok": True, "protocol": protocol.lower()}
+                if bootstrap is None:
+                    # Preserve the legacy individual admin API. Bootstrap history
+                    # must not contain any address, generated login or password.
+                    for key in ("panel", "panel_path", "login", "password", "address", "connection_password"):
+                        if isinstance(reply.get(key), str):
+                            result[key] = reply[key]
+                state = "done"
                 if configure is not None:
                     try:
-                        configure(protocol, detected)
+                        configure(protocol, reply.get("management"))
                     except Exception:
-                        result["configuration_error"] = "Ядро запущено, но API управления не подтвердил настройки"
-                        self.log(f"Не удалось подключить API управления {protocol}")
+                        state = "unconfigured"
+                        result["configuration_error"] = "API управления не подтвердил настройки"
                     else:
                         result["configured"] = True
-                with self.lock:
-                    item.update(state="done", result=result)
-                self.log(f"Ядро {protocol} запущено")
+                update = {"state": state, "result": result}
+            except subprocess.TimeoutExpired:
+                update = {"state": "error", "error": "Истекло время ожидания установщика. Проверьте состояние службы."}
+            except Exception as error:
+                message = str(error)
+                if message not in INSTALL_DIAGNOSTICS:
+                    message = "Установщик не подтвердил успех. Проверьте системный журнал."
+                update = {"state": "error", "error": message}
+            with self.lock:
+                item.update(update)
+            self.log(f"Установка {protocol}: {update['state']}")
         with self.lock:
-            self.core_job["state"] = "done"
+            states = {item["state"] for item in items}
+            if states <= {"done", "retained"}:
+                self.core_job["state"] = "done"
+            elif states == {"error"}:
+                self.core_job["state"] = "error"
+            elif states <= {"done", "retained", "needs_setup"}:
+                self.core_job["state"] = "needs_setup"
+            else:
+                self.core_job["state"] = "partial"
 
     def action(self, *args):
         if not self.admin:

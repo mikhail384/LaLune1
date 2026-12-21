@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:web/web.dart' as web;
 
+import 'feed_manager.dart';
+
 const fields = <String, Map<String, String>>{
   'RoVS': {
     'url': 'Адрес API ядра',
@@ -297,8 +299,8 @@ class _PanelState extends State<Panel> {
       if (!mounted || session == null) return;
       final installationFinished =
           selected == 2 &&
-          result['state'] == 'done' &&
-          coreJob['state'] != 'done';
+          const {'done', 'partial', 'error', 'needs_setup'}.contains(result['state']) &&
+          coreJob['state'] != result['state'];
       setState(() {
         if (selected == 0) metrics = result;
         if (selected == 1) online = (result['active'] as Record?) ?? {};
@@ -440,7 +442,7 @@ class _PanelState extends State<Panel> {
                       Text('Срок на сервере ToTS — $upstreamExpiry'),
                     const SizedBox(height: 18),
                     Text(
-                      'Ссылка управления подпиской',
+                      'Страница отдельного профиля',
                       style: Theme.of(context).textTheme.titleSmall,
                     ),
                     Row(
@@ -498,6 +500,15 @@ class _PanelState extends State<Panel> {
               onPressed: busy ? null : addConfig,
               icon: const Icon(Icons.add),
               label: const Text('Создать конфиг'),
+            ),
+            OutlinedButton.icon(
+              onPressed: busy ? null : () => showDialog<void>(
+                context: context,
+                barrierDismissible: false,
+                builder: (_) => FeedManager(api: api, profiles: configs),
+              ),
+              icon: const Icon(Icons.subscriptions_outlined),
+              label: const Text('Подписки'),
             ),
             OutlinedButton.icon(
               onPressed: busy ? null : addGroup,
@@ -649,9 +660,39 @@ class _PanelState extends State<Panel> {
       final result = await api(
         'host/install',
         method: 'POST',
-        body: {'protocol': protocol, ...value},
+        body: {'protocol': protocol, 'mode': 'bootstrap', ...value},
       );
       if (mounted) setState(() => coreJob = result);
+    });
+  }
+
+  Future<void> enterOwnerSettings(String protocol) async {
+    final labels = Map<String, String>.of(fields[protocol]!);
+    // Only the owner's management service. Do not request session files, call
+    // hashes or credentials of external providers in the bootstrap wizard.
+    labels.remove('hashes');
+    labels.remove('providerData');
+    labels['token'] = 'Токен вашего API управления';
+    if (protocol == 'ToTS') {
+      labels['provider'] = 'Тип уже настроенного вами провайдера';
+    }
+    final value = await showDialog<Record>(
+      context: context,
+      builder: (_) => EditForm(
+        'Параметры вашего сервера: $protocol',
+        labels,
+        initial: (settings[protocol] as Record?) ?? {},
+      ),
+    );
+    if (value == null || !mounted) return;
+    await run(() async {
+      await api('host/bootstrap-settings/$protocol', method: 'PUT', body: value);
+      await refresh();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Параметры сохранены. Соединение с API не проверялось.'),
+        ));
+      }
     });
   }
 
@@ -660,17 +701,39 @@ class _PanelState extends State<Panel> {
     return Card(
       child: Column(
         children: [
+          if (const {'partial', 'error', 'needs_setup'}.contains(coreJob['state']))
+            ListTile(
+              title: Text(
+                switch (coreJob['state']) {
+                  'needs_setup' => 'Проверка завершена: нужна настройка',
+                  'partial' => 'Установка завершена с замечаниями',
+                  _ => 'Не удалось установить ядра',
+                },
+              ),
+            ),
           for (final item in items)
             ListTile(
               title: Text(item['protocol'] as String),
+              trailing:
+                  const {'needs_setup', 'unconfigured'}.contains(item['state']) &&
+                          fields.containsKey(item['protocol'])
+                      ? TextButton(
+                        onPressed: busy ? null : () => enterOwnerSettings(item['protocol'] as String),
+                        child: const Text('Параметры моего сервера'),
+                      )
+                      : null,
               subtitle: SelectableText(
                 [
                   switch (item['state']) {
                     'done' => 'Ядро запущено',
+                    'retained' => 'Существующая конфигурация сохранена',
+                    'needs_setup' => 'Нужна настройка',
+                    'unconfigured' => 'Ядро запущено без подтверждения API',
                     'error' => item['error'] as String,
                     'running' => 'Установка…',
                     _ => 'В очереди',
                   },
+                  if (item['note'] case final String note) note,
                   if (item['result'] case final Record result) ...[
                     if (result['configured'] == true) 'API управления настроен',
                     if (result['configuration_error'] case final String error)

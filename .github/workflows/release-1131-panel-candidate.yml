@@ -1,0 +1,43 @@
+name: Validate LaLune 1.1.31 panel candidate
+on:
+  push:
+    branches: [release/1.1.31]
+    paths:
+      - 'Core/Panel/**'
+      - '.github/workflows/release-1131-panel-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  panel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.5'
+          channel: stable
+      - run: python3 -m pip install -r Core/Panel/server/requirements.txt
+      - run: python3 -B -m unittest discover -s Core/Panel/server -p 'test_*.py'
+      - run: python3 -B -m unittest discover -s Frontend/test -p test_panel_status_reader.py
+      - name: Build panel web release
+        working-directory: Core/Panel
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter build web --release --no-web-resources-cdn
+      - name: Validate and stage panel package without installation
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/panel-release-candidate.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LaLune-Panel-1.1.31-candidate
+          path: panel-candidate/*
+          if-no-files-found: error

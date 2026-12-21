@@ -41,4 +41,8 @@ echo 'LALUNE_PROGRESS|99|Запускаем установку ядер…'
 if ! bash "$work/LaLune-Panel/install-cores.sh" "$LALUNE_HOST"; then
   echo 'Панель запущена, но очередь установки ядер не удалось запустить. Проверь журнал.'
 fi
+# Only an explicitly projected, loopback-only status is reported to the app.
+if declare -F lalune_panel_status >/dev/null; then
+  lalune_panel_status "$LALUNE_PANEL_PORT" || echo 'LALUNE_COMPONENTS|1|{"job":"unavailable","items":[]}'
+fi
 printf 'LALUNE_RESULT|%s|%s\n' "$mode" "$LALUNE_PANEL_PORT"
