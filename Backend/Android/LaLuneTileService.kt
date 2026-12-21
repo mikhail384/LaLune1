@@ -132,6 +132,10 @@ class LaLuneTileService : TileService() {
             active = connected || busy,
             subtitle = when {
                 connected && LaLuneVpnService.snapshotTunnelSleeping -> "Туннель спит"
+                connected && LaLuneVpnService.snapshotMessage in listOf(
+                    LaLuneVpnService.MESSAGE_NETWORK_WAITING,
+                    LaLuneVpnService.MESSAGE_NETWORK_RECOVERING,
+                ) -> LaLuneVpnService.snapshotMessage
                 connected -> "Подключено"
                 busy -> "Подключение…"
                 state == "error" -> "Ошибка"

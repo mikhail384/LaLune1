@@ -1,0 +1,82 @@
+name: Validate Android network recovery
+
+on:
+  push:
+    branches: [qa/android-network-recovery]
+    paths:
+      - 'Backend/Android/LaLuneVpnService.kt'
+      - 'Backend/Android/LaLuneTileService.kt'
+      - 'Backend/Android/Tests/NetworkRecoveryStateTest.java'
+      - 'Frontend/android/app/src/main/java/com/lalune/lalune/NetworkRecoveryState.java'
+      - '.github/workflows/qa-android-network-recovery.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  network-state:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test network event and cancellation scenarios
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/network-tests"
+          javac --release 17 -d "$RUNNER_TEMP/network-tests" \
+            Frontend/android/app/src/main/java/com/lalune/lalune/NetworkRecoveryState.java \
+            Backend/Android/Tests/NetworkRecoveryStateTest.java
+          java -cp "$RUNNER_TEMP/network-tests" com.lalune.lalune.NetworkRecoveryStateTest
+  android-compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: network-state
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.5'
+          channel: stable
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Configure Flutter Gradle repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLUTTER_BIN="$(command -v flutter)"
+          FLUTTER_ROOT="$(cd "$(dirname "$FLUTTER_BIN")/.." && pwd)"
+          python .github/scripts/patch_flutter_gradle_repositories.py --github-env "$GITHUB_ENV" "$FLUTTER_ROOT"
+          install -D -m 644 .github/scripts/android-maven-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/lalune-maven-mirror.gradle"
+      - name: Prepare app sources without native core downloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          DST=Frontend/android/app/src/main/kotlin/com/lalune/lalune
+          mkdir -p "$DST"
+          cp Backend/Android/*.kt "$DST/"
+          cp -r Assets Frontend/assets
+          python -m pip install Pillow
+          python make_icons.py
+      - name: Resolve Flutter dependencies
+        working-directory: Frontend
+        run: flutter pub get
+      - name: Compile Android Kotlin and Java
+        working-directory: Frontend
+        env:
+          LALUNE_CI_UNSIGNED: 'true'
+        run: |
+          set -euo pipefail
+          # Let Flutter generate the Gradle wrapper and local project settings.
+          # The debug APK is build-only: it is not signed for release, uploaded,
+          # installed, or executed. No new native cores or provider sessions.
+          flutter build apk --debug --no-pub
