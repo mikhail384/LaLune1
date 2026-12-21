@@ -1,0 +1,77 @@
+name: Validate Android 16 APK installation
+on:
+  push:
+    branches: ['qa/android16-install-1131']
+    paths: ['.github/workflows/qa-android16-install-1131.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  install-api36:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download exact published APKs
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 --max-time 180 https://github.com/mikhail384/LaLune1/releases/download/1.1.30/LaLune-Android.apk -o "$RUNNER_TEMP/actual30.apk"
+          curl -fsSL --retry 2 --max-time 180 https://github.com/mikhail384/LaLune1/releases/download/1.1.31/LaLune-Android.apk -o "$RUNNER_TEMP/actual31.apk"
+          cd "$RUNNER_TEMP"
+          echo '60908b78f7944bfb1c0a276fe38234e54989aa05f0e0bb23cb4a8e64fe7c90d1  actual30.apk' | sha256sum -c
+          echo '6f030473322f56f18aa2dd064c66c458f04e27825aff69b13e906229a125b55b  actual31.apk' | sha256sum -c
+          unzip -tq actual30.apk
+          unzip -tq actual31.apk
+      - name: Prepare official Android SDK image
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "emulator" "build-tools;36.0.0" "system-images;android-36;google_apis;x86_64"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/actual30.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/actual31.apk"
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name lalune_install_api36 --package "system-images;android-36;google_apis;x86_64"
+      - name: Boot disposable emulator and compare clean install and upgrade
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_SERIAL=emulator-5554
+          emulator -avd lalune_install_api36 -port 5554 -no-window -no-audio -no-snapshot -wipe-data -gpu swiftshader_indirect -memory 3072 >"$RUNNER_TEMP/emu.log" 2>&1 &
+          pid=$!
+          trap 'adb emu kill || true; kill "$pid" || true; tail -100 "$RUNNER_TEMP/emu.log"' EXIT
+          timeout 300 adb wait-for-device
+          for i in $(seq 1 180); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 36
+          adb shell getprop ro.product.cpu.abilist
+          adb shell getconf PAGE_SIZE
+          adb shell svc wifi disable
+          adb shell svc data disable
+          adb shell pm path com.lalune.lalune.test && { echo 'Unexpected existing application'; exit 1; } || true
+          status=0
+          do_install() {
+            local label="$1"; shift
+            echo "=== $label ==="
+            adb logcat -c
+            if timeout 120 adb install "$@" >"$RUNNER_TEMP/install-output.txt" 2>&1; then
+              cat "$RUNNER_TEMP/install-output.txt"
+              adb shell dumpsys package com.lalune.lalune.test | grep -E 'version(Name|Code)=' | head -5
+              return 0
+            else
+              cat "$RUNNER_TEMP/install-output.txt"
+              adb logcat -d -t 600 | grep -Ei 'PackageManager|PackageInstaller|NativeLibraryHelper|INSTALL_FAILED|PackageParser' | tail -100 || true
+              return 1
+            fi
+          }
+          if do_install "1.1.30 clean install" "$RUNNER_TEMP/actual30.apk"; then
+            do_install "1.1.30 -> 1.1.31 upgrade" -r "$RUNNER_TEMP/actual31.apk" || status=1
+            adb uninstall com.lalune.lalune.test
+          else
+            status=1
+          fi
+          do_install "1.1.31 clean install" "$RUNNER_TEMP/actual31.apk" || status=1
+          adb uninstall com.lalune.lalune.test || true
+          exit "$status"
