@@ -1,4 +1,4 @@
-name: Validate Android 16 APK installation
+name: Validate Android 16 APK installation 1.1.32
 on:
   push:
     branches: ['qa/android16-install-1131']
@@ -14,21 +14,23 @@ jobs:
       - name: Download exact published APKs
         run: |
           set -euo pipefail
-          curl -fsSL --retry 2 --max-time 180 https://github.com/mikhail384/LaLune1/releases/download/1.1.30/LaLune-Android.apk -o "$RUNNER_TEMP/actual30.apk"
           curl -fsSL --retry 2 --max-time 180 https://github.com/mikhail384/LaLune1/releases/download/1.1.31/LaLune-Android.apk -o "$RUNNER_TEMP/actual31.apk"
+          curl -fsSL --retry 2 --max-time 180 https://github.com/mikhail384/LaLune1/releases/download/1.1.32/LaLune-Android.apk -o "$RUNNER_TEMP/actual32.apk"
           cd "$RUNNER_TEMP"
-          echo '60908b78f7944bfb1c0a276fe38234e54989aa05f0e0bb23cb4a8e64fe7c90d1  actual30.apk' | sha256sum -c
           echo '6f030473322f56f18aa2dd064c66c458f04e27825aff69b13e906229a125b55b  actual31.apk' | sha256sum -c
-          unzip -tq actual30.apk
+          echo '8350aaeee96f56a0c7b5b58007caa7bf5803ca87240bc77bbbbab75d39ad50f5  actual32.apk' | sha256sum -c
           unzip -tq actual31.apk
+          unzip -tq actual32.apk
       - name: Prepare official Android SDK image
         run: |
           set -euo pipefail
           test -e /dev/kvm
           sudo chown "$USER" /dev/kvm
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "emulator" "build-tools;36.0.0" "system-images;android-36;google_apis;x86_64"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/actual30.apk"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/actual31.apk"
+          for apk in actual31.apk actual32.apk; do
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/$apk" | tee "$RUNNER_TEMP/${apk}.cert"
+            grep -Fi 'Signer #1 certificate SHA-256 digest: 2d049715dba57f5ae7f566c436cdca1d775131a153a6f0017468f87300ad37a0' "$RUNNER_TEMP/${apk}.cert"
+          done
           export ANDROID_USER_HOME="$RUNNER_TEMP/lalune-android-home"
           export ANDROID_AVD_HOME="$RUNNER_TEMP/lalune-avds"
           mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
@@ -68,12 +70,15 @@ jobs:
           fi
           status=0
           do_install() {
-            local label="$1"; shift
+            local label="$1" expected="$2"; shift 2
             echo "=== $label ==="
             adb logcat -c
             if timeout 120 adb install "$@" >"$RUNNER_TEMP/install-output.txt" 2>&1; then
               cat "$RUNNER_TEMP/install-output.txt"
-              adb shell dumpsys package com.lalune.lalune.test | grep -E 'version(Name|Code)=' | head -5
+              grep -Fx Success "$RUNNER_TEMP/install-output.txt" || return 1
+              adb shell dumpsys package com.lalune.lalune.test >"$RUNNER_TEMP/package.txt"
+              grep -E 'version(Name|Code)=' "$RUNNER_TEMP/package.txt" | head -5
+              grep -F "versionName=$expected" "$RUNNER_TEMP/package.txt" || return 1
               return 0
             else
               cat "$RUNNER_TEMP/install-output.txt"
@@ -81,12 +86,19 @@ jobs:
               return 1
             fi
           }
-          if do_install "1.1.30 clean install" "$RUNNER_TEMP/actual30.apk"; then
-            do_install "1.1.30 -> 1.1.31 upgrade" -r "$RUNNER_TEMP/actual31.apk" || status=1
+          if do_install "1.1.31 clean install" 1.1.31 "$RUNNER_TEMP/actual31.apk"; then
+            before="$(adb shell pm list packages -U com.lalune.lalune.test | tr -d '\r')"
+            if do_install "1.1.31 -> 1.1.32 upgrade" 1.1.32 -r "$RUNNER_TEMP/actual32.apk"; then
+              after="$(adb shell pm list packages -U com.lalune.lalune.test | tr -d '\r')"
+              printf 'Before: %s\nAfter: %s\n' "$before" "$after"
+              test -n "$before" && test "$before" = "$after" || status=1
+            else
+              status=1
+            fi
             adb uninstall com.lalune.lalune.test
           else
             status=1
           fi
-          do_install "1.1.31 clean install" "$RUNNER_TEMP/actual31.apk" || status=1
+          do_install "1.1.32 clean install" 1.1.32 "$RUNNER_TEMP/actual32.apk" || status=1
           adb uninstall com.lalune.lalune.test || true
           exit "$status"
