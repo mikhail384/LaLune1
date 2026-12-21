@@ -29,17 +29,29 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "emulator" "build-tools;36.0.0" "system-images;android-36;google_apis;x86_64"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/actual30.apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/actual31.apk"
-          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name lalune_install_api36 --package "system-images;android-36;google_apis;x86_64"
+          export ANDROID_USER_HOME="$RUNNER_TEMP/lalune-android-home"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/lalune-avds"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name lalune_install_api36 --package "system-images;android-36;google_apis;x86_64" --path "$ANDROID_AVD_HOME/lalune_install_api36.avd"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx lalune_install_api36
       - name: Boot disposable emulator and compare clean install and upgrade
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           export ANDROID_SERIAL=emulator-5554
+          export ANDROID_USER_HOME="$RUNNER_TEMP/lalune-android-home"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/lalune-avds"
+          emulator -list-avds | grep -Fx lalune_install_api36
           emulator -avd lalune_install_api36 -port 5554 -no-window -no-audio -no-snapshot -wipe-data -gpu swiftshader_indirect -memory 3072 >"$RUNNER_TEMP/emu.log" 2>&1 &
           pid=$!
           trap 'adb emu kill || true; kill "$pid" || true; tail -100 "$RUNNER_TEMP/emu.log"' EXIT
-          timeout 300 adb wait-for-device
+          for i in $(seq 1 60); do
+            kill -0 "$pid"
+            if adb get-state 2>/dev/null | grep -qx device; then break; fi
+            sleep 5
+          done
+          adb get-state | grep -qx device
           for i in $(seq 1 180); do
             if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
             sleep 2
@@ -50,7 +62,10 @@ jobs:
           adb shell getconf PAGE_SIZE
           adb shell svc wifi disable
           adb shell svc data disable
-          adb shell pm path com.lalune.lalune.test && { echo 'Unexpected existing application'; exit 1; } || true
+          if adb shell pm path com.lalune.lalune.test 2>/dev/null | grep -q '^package:'; then
+            echo 'Unexpected existing application'
+            exit 1
+          fi
           status=0
           do_install() {
             local label="$1"; shift
