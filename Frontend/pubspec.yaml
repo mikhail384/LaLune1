@@ -91,6 +91,7 @@ flutter:
     # Сами .ttf попадают в бандл через раздел fonts ниже, поэтому здесь только
     # текст лицензии, а не копия шрифтов.
     - assets/fonts/OFL.txt
+    - assets/THIRD_PARTY_NOTICES.txt
 
   shaders:
     - shaders/glass_modal.frag
