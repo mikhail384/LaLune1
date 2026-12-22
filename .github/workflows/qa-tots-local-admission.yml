@@ -1,0 +1,41 @@
+name: QA local-only offline admission
+on:
+  push:
+    branches: ['qa/tots-local-admission-20261222']
+    paths:
+      - 'Backend/Android/Tests/qa1133/tots-local-admission-QA.patch'
+      - '.github/workflows/qa-tots-local-admission.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-local-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Endlad2/ToTS
+          ref: f818d3052312e6fb84917fd14c302697b611934e
+          path: tots-source
+          persist-credentials: false
+      - name: Verify the exact pin and apply local-only QA source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tots-source
+          test "$(git rev-parse HEAD)" = f818d3052312e6fb84917fd14c302697b611934e
+          git apply --check ../Backend/Android/Tests/qa1133/tots-local-admission-QA.patch
+          git apply ../Backend/Android/Tests/qa1133/tots-local-admission-QA.patch
+          git diff --stat
+      - name: Compile binary and run exclusively synthetic local gate tests
+        working-directory: tots-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p tots-android local_offline_gate::tests -- --nocapture
+          cargo test --locked -p tots-android local_admission::tests -- --nocapture
+          cargo check --locked -p tots-android
