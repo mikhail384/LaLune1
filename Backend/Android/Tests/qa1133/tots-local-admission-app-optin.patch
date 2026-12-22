@@ -1,0 +1,11 @@
+diff --git a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaConfig.java b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaConfig.java
+index 4df1576..6e2fb98 100644
+--- a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaConfig.java
++++ b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaConfig.java
+@@ -3,5 +3,5 @@ package com.lalune.lalune;
+ /** Dedicated QA source opt-in only. Production/default builds never activate it. */
+ public final class LocalPhysicalStateQaConfig {
+     private LocalPhysicalStateQaConfig() {}
+-    public static final boolean ENABLED = false;
++    public static final boolean ENABLED = true;
+ }
