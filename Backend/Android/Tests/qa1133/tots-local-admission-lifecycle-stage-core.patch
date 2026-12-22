@@ -1,0 +1,345 @@
+--- a/tots-android/src/workers.rs
++++ b/tots-android/src/workers.rs
+@@ -1,5 +1,8 @@
+ use crate::bootstrap::{BootstrapPool, VK_WORKERS_PER_BOOTSTRAP};
+ use crate::local_admission::{self, LocalAdmission};
++#[path = "local_lifecycle_stage.rs"]
++mod local_lifecycle_stage;
++use local_lifecycle_stage::{LifecycleStage, StageSlot, aggregate_stages};
+ use anyhow::{anyhow, Context, Result};
+ use portable_atomic::AtomicU64;
+ use std::{
+@@ -219,6 +222,7 @@
+     id: usize,
+     preferred_provider: ProviderName,
+     healthy: AtomicBool,
++    lifecycle_stage: StageSlot,
+     provider: RwLock<Option<ProviderName>>,
+     sender: mpsc::Sender<OutboundPacket>,
+     route_ips: RwLock<Vec<Ipv4Addr>>,
+@@ -245,6 +249,7 @@
+     handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+     bootstraps: Arc<BootstrapPool>,
+     pub stats: Arc<TrafficStats>,
++    qa_stage_telemetry: AtomicBool,
+ }
+ 
+ impl WorkerManager {
+@@ -286,6 +291,7 @@
+                 id,
+                 preferred_provider: order[0],
+                 healthy: AtomicBool::new(false),
++                lifecycle_stage: StageSlot::default(),
+                 provider: RwLock::new(None),
+                 sender,
+                 route_ips: RwLock::new(Vec::new()),
+@@ -306,10 +312,13 @@
+             handles: Mutex::new(Vec::new()),
+             bootstraps: bootstraps.clone(),
+             stats: Arc::new(TrafficStats::default()),
++            qa_stage_telemetry: AtomicBool::new(false),
+         });
+         let startup_gate = Arc::new(Semaphore::new(STARTUP_PARALLELISM));
+         let (local_admission, observer) =
+             local_admission::start(local_state_file, shutdown_rx.clone());
++        let qa_stage_telemetry = observer.is_some();
++        manager.qa_stage_telemetry.store(qa_stage_telemetry, Ordering::Relaxed);
+         let mut handles = Vec::with_capacity(workers + if observer.is_some() { 1 } else { 0 });
+         if let Some(observer) = observer {
+             handles.push(observer);
+@@ -327,6 +336,7 @@
+                 bootstraps.clone(),
+                 startup_gate.clone(),
+                 local_admission.clone(),
++                qa_stage_telemetry,
+                 providers,
+                 slot,
+                 receiver,
+@@ -514,6 +524,19 @@
+     }
+ 
+     pub fn log_status(&self) {
++        // QA-only snapshot at the existing status call cadence. No per-worker logs.
++        if self.qa_stage_telemetry.load(Ordering::Relaxed) {
++            let counts = aggregate_stages(self.slots.iter().map(|slot| &slot.lifecycle_stage));
++            info!(
++                other = counts[0],
++                admission_wait = counts[1],
++                permit_wait = counts[2],
++                connect_in_progress = counts[3],
++                run_in_progress = counts[4],
++                cleanup_in_progress = counts[5],
++                "local worker lifecycle stages (QA)"
++            );
++        }
+         let tx = self.stats.tun_tx_bytes.load(Ordering::Relaxed);
+         let rx = self.stats.tun_rx_bytes.load(Ordering::Relaxed);
+         let total = tx.saturating_add(rx);
+@@ -693,6 +716,7 @@
+     bootstraps: Arc<BootstrapPool>,
+     startup_gate: Arc<Semaphore>,
+     mut local_admission: LocalAdmission,
++    qa_stage_telemetry: bool,
+     providers: Vec<ProviderName>,
+     slot: Arc<WorkerSlot>,
+     mut outbound_rx: mpsc::Receiver<OutboundPacket>,
+@@ -719,7 +743,10 @@
+         if *shutdown.borrow() {
+             break;
+         }
+-        if !local_admission.wait(&mut shutdown).await {
++        if !{
++            let _stage = slot.lifecycle_stage.enter(qa_stage_telemetry, LifecycleStage::AdmissionWait);
++            local_admission.wait(&mut shutdown).await
++        } {
+             break;
+         }
+         let provider = select_provider(&providers, failures);
+@@ -734,14 +761,17 @@
+             attempt = failures + 1,
+             "worker connecting"
+         );
+-        let permit = tokio::select! {
+-            permit = startup_gate.clone().acquire_owned() => match permit {
+-                Ok(permit) => permit,
+-                Err(_) => break,
+-            },
+-            changed = shutdown.changed() => {
+-                if changed.is_err() || *shutdown.borrow() { break; }
+-                continue;
++        let permit = {
++            let _stage = slot.lifecycle_stage.enter(qa_stage_telemetry, LifecycleStage::PermitWait);
++            tokio::select! {
++                permit = startup_gate.clone().acquire_owned() => match permit {
++                    Ok(permit) => permit,
++                    Err(_) => break,
++                },
++                changed = shutdown.changed() => {
++                    if changed.is_err() || *shutdown.borrow() { break; }
++                    continue;
++                }
+             }
+         };
+         // The original scheduler permit was acquired normally. Re-check
+@@ -751,16 +781,19 @@
+             drop(permit);
+             continue;
+         }
+-        let connected = connect_path(
+-            &cfg,
+-            provider,
+-            slot.id,
+-            failures,
+-            engine.clone(),
+-            relay_only,
+-            &bootstraps,
+-        )
+-        .await;
++        let connected = {
++            let _stage = slot.lifecycle_stage.enter(qa_stage_telemetry, LifecycleStage::Connect);
++            connect_path(
++                &cfg,
++                provider,
++                slot.id,
++                failures,
++                engine.clone(),
++                relay_only,
++                &bootstraps,
++            )
++            .await
++        };
+         drop(permit);
+         match connected {
+             Ok(connected) => {
+@@ -805,21 +838,27 @@
+                     }
+                 }
+                 let connected_at = Instant::now();
+-                let result = run_worker(
+-                    slot.clone(),
+-                    engine.clone(),
+-                    path.clone(),
+-                    recovery.clone(),
+-                    &mut outbound_rx,
+-                    inbound_tx.clone(),
+-                    shutdown.clone(),
+-                )
+-                .await;
++                let result = {
++                    let _stage = slot.lifecycle_stage.enter(qa_stage_telemetry, LifecycleStage::Run);
++                    run_worker(
++                        slot.clone(),
++                        engine.clone(),
++                        path.clone(),
++                        recovery.clone(),
++                        &mut outbound_rx,
++                        inbound_tx.clone(),
++                        shutdown.clone(),
++                    )
++                    .await
++                };
+                 slot.healthy.store(false, Ordering::Release);
+-                let _ = path.close().await;
+-                if provider != ProviderName::Vk {
+-                    if let Err(error) = provider_impl.cleanup(&provider_data, &bootstrap).await {
+-                        warn!(worker = slot.id, provider = provider.as_str(), %error, "provider cleanup failed");
++                {
++                    let _stage = slot.lifecycle_stage.enter(qa_stage_telemetry, LifecycleStage::Cleanup);
++                    let _ = path.close().await;
++                    if provider != ProviderName::Vk {
++                        if let Err(error) = provider_impl.cleanup(&provider_data, &bootstrap).await {
++                            warn!(worker = slot.id, provider = provider.as_str(), %error, "provider cleanup failed");
++                        }
+                     }
+                 }
+                 if *shutdown.borrow() {
+@@ -1575,6 +1614,7 @@
+                     id,
+                     preferred_provider: ProviderName::Vk,
+                     healthy: AtomicBool::new(id < 10),
++                    lifecycle_stage: StageSlot::default(),
+                     provider: RwLock::new(None),
+                     sender,
+                     route_ips: RwLock::new(Vec::new()),
+@@ -1604,6 +1644,7 @@
+             ready_epoch_tx,
+             handles: Mutex::new(Vec::new()),
+             stats: Arc::new(TrafficStats::default()),
++            qa_stage_telemetry: AtomicBool::new(false),
+             bootstraps: Arc::new(BootstrapPool::new()),
+         };
+         assert!(manager
+@@ -1628,6 +1669,7 @@
+             id: 0,
+             preferred_provider: ProviderName::Vk,
+             healthy: AtomicBool::new(false),
++            lifecycle_stage: StageSlot::default(),
+             provider: RwLock::new(None),
+             sender,
+             route_ips: RwLock::new(Vec::new()),
+@@ -1656,6 +1698,7 @@
+             handles: Mutex::new(Vec::new()),
+             bootstraps: Arc::new(BootstrapPool::new()),
+             stats: Arc::new(TrafficStats::default()),
++            qa_stage_telemetry: AtomicBool::new(false),
+         });
+ 
+         let packet = vec![0x45; 20];
+--- /dev/null
++++ b/tots-android/src/local_lifecycle_stage.rs
+@@ -0,0 +1,115 @@
++//! QA-only diagnostic snapshot of the supervisor's local lifecycle stage.
++//! No scheduler, network, provider, or retry behavior belongs in this module.
++use std::sync::atomic::{AtomicU8, Ordering};
++
++#[repr(u8)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum LifecycleStage {
++    AdmissionWait = 1,
++    PermitWait = 2,
++    Connect = 3,
++    Run = 4,
++    Cleanup = 5,
++}
++
++#[derive(Default)]
++pub(super) struct StageSlot(AtomicU8);
++
++impl StageSlot {
++    /// Each worker owns a single slot. The status task only reads it.
++    /// No state is written for the default (non-QA) execution path.
++    pub(super) fn enter(&self, enabled: bool, phase: LifecycleStage) -> StageGuard<'_> {
++        let slot = if enabled {
++            self.0.store(phase as u8, Ordering::Relaxed);
++            Some(self)
++        } else {
++            None
++        };
++        StageGuard(slot)
++    }
++}
++
++pub(super) struct StageGuard<'a>(Option<&'a StageSlot>);
++
++impl Drop for StageGuard<'_> {
++    fn drop(&mut self) {
++        if let Some(slot) = self.0 {
++            slot.0.store(0, Ordering::Relaxed);
++        }
++    }
++}
++
++/// One load per slot; the total is always the number of slots.
++/// "Other" includes original uninstrumented intervals and exited workers.
++/// This is a point-sampled approximation, not a simultaneous barrier.
++pub(super) fn aggregate_stages<'a>(slots: impl Iterator<Item = &'a StageSlot>) -> [usize; 6] {
++    let mut counts = [0; 6];
++    for slot in slots {
++        let stage = usize::from(slot.0.load(Ordering::Relaxed));
++        let index = if stage < counts.len() { stage } else { 0 };
++        counts[index] += 1;
++    }
++    counts
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::panic::{catch_unwind, AssertUnwindSafe};
++
++    #[test]
++    fn disabled_never_publishes_any_stage() {
++        let slot = StageSlot::default();
++        for phase in [
++            LifecycleStage::AdmissionWait, LifecycleStage::PermitWait,
++            LifecycleStage::Connect, LifecycleStage::Run, LifecycleStage::Cleanup,
++        ] {
++            let guard = slot.enter(false, phase);
++            assert_eq!(aggregate_stages([&slot].into_iter()), [1, 0, 0, 0, 0, 0]);
++            drop(guard);
++        }
++    }
++
++    #[test]
++    fn bounded_aggregate_and_drop_of_every_stage() {
++        let slots: Vec<_> = (0..100).map(|_| StageSlot::default()).collect();
++        let phases = [
++            LifecycleStage::AdmissionWait, LifecycleStage::PermitWait,
++            LifecycleStage::Connect, LifecycleStage::Run, LifecycleStage::Cleanup,
++        ];
++        let guards: Vec<_> = slots.iter().enumerate()
++            .map(|(i, slot)| slot.enter(true, phases[i % phases.len()]))
++            .collect();
++        assert_eq!(aggregate_stages(slots.iter()), [0, 20, 20, 20, 20, 20]);
++        drop(guards);
++        assert_eq!(aggregate_stages(slots.iter()), [100, 0, 0, 0, 0, 0]);
++    }
++
++    #[test]
++    fn unwinding_and_repeated_original_attempts_do_not_leave_stale_counts() {
++        let slot = StageSlot::default();
++        assert!(catch_unwind(AssertUnwindSafe(|| {
++            let _guard = slot.enter(true, LifecycleStage::Connect);
++            panic!("synthetic");
++        })).is_err());
++        assert_eq!(aggregate_stages([&slot].into_iter()), [1, 0, 0, 0, 0, 0]);
++        for _ in 0..1000 {
++            let guard = slot.enter(true, LifecycleStage::Cleanup);
++            assert_eq!(aggregate_stages([&slot].into_iter()), [0, 0, 0, 0, 0, 1]);
++            drop(guard);
++            assert_eq!(aggregate_stages([&slot].into_iter()), [1, 0, 0, 0, 0, 0]);
++        }
++    }
++
++    #[test]
++    fn early_return_releases_guard() {
++        fn early(slot: &StageSlot) -> Result<(), ()> {
++            let _stage = slot.enter(true, LifecycleStage::PermitWait);
++            Err(())?;
++            Ok(())
++        }
++        let slot = StageSlot::default();
++        assert!(early(&slot).is_err());
++        assert_eq!(aggregate_stages([&slot].into_iter()), [1, 0, 0, 0, 0, 0]);
++    }
++}
