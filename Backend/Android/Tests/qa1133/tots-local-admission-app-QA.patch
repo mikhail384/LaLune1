@@ -1,0 +1,638 @@
+diff --git a/Backend/Android/CoreManager.kt b/Backend/Android/CoreManager.kt
+index 99fda9a..65390c1 100644
+--- a/Backend/Android/CoreManager.kt
++++ b/Backend/Android/CoreManager.kt
+@@ -603,6 +603,7 @@ class CoreManager(private val context: Context) {
+         mrttBinding: String = "",
+         vkBootstrapToken: String? = null,
+         joreyLink: String? = null,
++        localPhysicalStatePath: String? = null,
+         onLog: (String) -> Unit,
+     ): Boolean {
+         val corePath = getCorePath(protocol) ?: run {
+@@ -639,6 +640,12 @@ class CoreManager(private val context: Context) {
+                 pb.environment()["CSQTT_PASSWORD"] = password
+             }
+             if (protocol.equals(PROTO_TOTS, ignoreCase = true)) {
++                // Optional app-local QA observation path; older child builds ignore this key.
++                // Default builds do not pass it. No provider, arguments or process ownership change.
++                pb.environment().remove("LALUNE_LOCAL_PHYSICAL_STATE_FILE")
++                if (LocalPhysicalStateQaConfig.ENABLED && localPhysicalStatePath != null) {
++                    pb.environment()["LALUNE_LOCAL_PHYSICAL_STATE_FILE"] = localPhysicalStatePath
++                }
+                 val session = File(context.filesDir, "la-lune/session.wb-session")
+                 if (session.isFile) pb.environment()["TOTS_WB_CHAT_SESSION_FILE"] = session.absolutePath
+                 // MAX получает TURN из скрытого WebView (см. MaxTurnBridge), поэтому
+diff --git a/Backend/Android/LaLuneVpnService.kt b/Backend/Android/LaLuneVpnService.kt
+index eb94c01..6043ca6 100644
+--- a/Backend/Android/LaLuneVpnService.kt
++++ b/Backend/Android/LaLuneVpnService.kt
+@@ -268,6 +268,7 @@ class LaLuneVpnService : VpnService() {
+                     }
+                     return START_NOT_STICKY
+                 }
++                beginQaPhysicalStateSession()
+                 startFlow(startTicket)
+                 startNetworkMonitoring()
+             }
+@@ -288,8 +289,110 @@ class LaLuneVpnService : VpnService() {
+     private val physicalObservationLock = Any()
+     private var physicalCallback: ConnectivityManager.NetworkCallback? = null
+ 
++    // Optional source-opt-in QA state only. It never schedules a core or a connection.
++    // All ownership checks and publication are under the existing observation lock.
++    private var qaPhysicalStateSession: LocalPhysicalStateQaSession? = null
++    private var qaPhysicalConfirmJob: Job? = null
++
++    private fun beginQaPhysicalStateSession() {
++        if (!LocalPhysicalStateQaConfig.ENABLED ||
++            !snapshotProtocol.equals(CoreManager.PROTO_TOTS, ignoreCase = true)) return
++        synchronized(physicalObservationLock) {
++            if (!isRunning || stopping || revocationRequested) return
++            stopQaPhysicalStateSessionLocked()
++            qaPhysicalStateSession = runCatching { LocalPhysicalStateQaSession(filesDir) }
++                .onFailure { Log.w(TAG, "local QA physical state unavailable") }.getOrNull()
++        }
++    }
++
++    private fun qaPhysicalStatePath(): String? {
++        if (!LocalPhysicalStateQaConfig.ENABLED) return null
++        return synchronized(physicalObservationLock) {
++            if (!isRunning || stopping || revocationRequested) null
++            else qaPhysicalStateSession?.activeRecordPath()
++        }
++    }
++
++    private fun beginQaPhysicalRegistrationLocked(): Long {
++        if (!LocalPhysicalStateQaConfig.ENABLED) return LocalPhysicalStateQaSession.NO_TICKET
++        return runCatching { qaPhysicalStateSession?.beginRegistration() ?: LocalPhysicalStateQaSession.NO_TICKET }
++            .getOrElse {
++                Log.w(TAG, "local QA physical registration unavailable")
++                stopQaPhysicalStateSessionLocked()
++                LocalPhysicalStateQaSession.NO_TICKET
++            }
++    }
++
++    private fun invalidateQaPhysicalRegistrationLocked() {
++        if (!LocalPhysicalStateQaConfig.ENABLED) return
++        qaPhysicalConfirmJob?.cancel()
++        qaPhysicalConfirmJob = null
++        runCatching { qaPhysicalStateSession?.invalidateRegistration() }.onFailure {
++            Log.w(TAG, "local QA physical registration invalidation failed")
++            stopQaPhysicalStateSessionLocked()
++        }
++    }
++
++    private fun observeQaPhysicalCallbackLocked(
++        manager: ConnectivityManager,
++        registration: Long,
++        state: PhysicalNetworkObservation.State,
++    ) {
++        if (!LocalPhysicalStateQaConfig.ENABLED || registration == LocalPhysicalStateQaSession.NO_TICKET ||
++            !isRunning || stopping || revocationRequested) return
++        val session = qaPhysicalStateSession ?: return
++        qaPhysicalConfirmJob?.cancel()
++        qaPhysicalConfirmJob = null
++        val ticket = runCatching { session.callback(registration, state) }.getOrElse {
++            Log.w(TAG, "local QA physical observation publication failed")
++            stopQaPhysicalStateSessionLocked()
++            return
++        }
++        if (ticket == LocalPhysicalStateQaSession.NO_TICKET) return
++        // Read-only, app-visible local snapshots outside the platform callback and lock.
++        // Their generation and callback revision must still match when published.
++        qaPhysicalConfirmJob = scope.launch {
++            fun sample(): Boolean {
++                val evidence = LocalPhysicalSnapshot.capture(manager)
++                val now = android.os.SystemClock.elapsedRealtime()
++                return synchronized(physicalObservationLock) {
++                    if (qaPhysicalStateSession !== session || !isRunning || stopping || revocationRequested) false
++                    else runCatching {
++                        session.snapshot(registration, ticket, now, evidence.completeAppVisible,
++                            evidence.knownInternetPhysical, evidence.uncertain)
++                    }.getOrElse {
++                        Log.w(TAG, "local QA physical snapshot publication failed")
++                        stopQaPhysicalStateSessionLocked()
++                        false
++                    }
++                }
++            }
++            if (sample()) {
++                delay(LocalPhysicalStateQaSession.ABSENCE_CONFIRMATION_MS + 50L)
++                sample() // no retry loop, no active network call
++            }
++        }
++    }
++
++    private fun stopQaPhysicalStateSessionLocked() {
++        if (!LocalPhysicalStateQaConfig.ENABLED) return
++        qaPhysicalConfirmJob?.cancel()
++        qaPhysicalConfirmJob = null
++        // A terminal record is retained. The existing core owner is still solely
++        // responsible for its normal Stop/revoke; this does not wait or signal it.
++        runCatching { qaPhysicalStateSession?.stop() }.onFailure {
++            Log.w(TAG, "local QA physical state stop publication failed")
++        }
++    }
++
++    private fun stopQaPhysicalStateSession() {
++        if (!LocalPhysicalStateQaConfig.ENABLED) return
++        synchronized(physicalObservationLock) { stopQaPhysicalStateSessionLocked() }
++    }
++
+     private fun startPhysicalObservation(manager: ConnectivityManager) {
+         val observation = PhysicalNetworkObservation()
++        val qaRegistration = synchronized(physicalObservationLock) { beginQaPhysicalRegistrationLocked() }
+         val callback = object : ConnectivityManager.NetworkCallback() {
+             private var last = PhysicalNetworkObservation.State.UNKNOWN
+ 
+@@ -297,6 +400,7 @@ class LaLuneVpnService : VpnService() {
+                 synchronized(physicalObservationLock) {
+                     if (physicalCallback !== this || !isRunning || stopping) return
+                     val next = update()
++                    observeQaPhysicalCallbackLocked(manager, qaRegistration, next)
+                     if (next != last) {
+                         last = next
+                         notifyLog(this@LaLuneVpnService, "[VPN] physical transport: ${next.name}")
+@@ -327,7 +431,10 @@ class LaLuneVpnService : VpnService() {
+             manager.registerNetworkCallback(request, callback)
+         } catch (_: Exception) {
+             synchronized(physicalObservationLock) {
+-                if (physicalCallback === callback) physicalCallback = null
++                if (physicalCallback === callback) {
++                    physicalCallback = null
++                    invalidateQaPhysicalRegistrationLocked()
++                }
+             }
+             runCatching { manager.unregisterNetworkCallback(callback) }
+             notifyLog(this, "[VPN] Physical transport observation unavailable")
+@@ -336,6 +443,7 @@ class LaLuneVpnService : VpnService() {
+ 
+     private fun stopPhysicalObservation() {
+         val callback = synchronized(physicalObservationLock) {
++            invalidateQaPhysicalRegistrationLocked()
+             physicalCallback.also { physicalCallback = null }
+         }
+         if (callback != null) {
+@@ -434,6 +542,7 @@ class LaLuneVpnService : VpnService() {
+ 
+     private fun onTunnelFailure() {
+         if (!isRunning || stopping) return
++        stopQaPhysicalStateSession()
+         if (!holdTraffic()) return stopFlow()
+         isRunning = false
+         packetAdmission.revoke()
+@@ -947,7 +1056,9 @@ class LaLuneVpnService : VpnService() {
+                 val jsonArgs = runtime.optJSONArray("args") ?: JSONArray()
+                 val args = MutableList(jsonArgs.length()) { jsonArgs.optString(it) }
+                 args += if (joreyLink == null) listOf("--tun-fd-socket", fdSocketName) else listOf(fdSocketName)
+-                if (!coreManager.startCore(protocol, args = args, joreyLink = joreyLink, onLog = { line ->
++                if (!coreManager.startCore(protocol, args = args, joreyLink = joreyLink,
++                        localPhysicalStatePath = if (joreyLink == null) qaPhysicalStatePath() else null,
++                        onLog = { line ->
+                         Log.i(TAG, line)
+                         notifyLog(this, line, core = true)
+                         val plain = totsAnsiPattern.replace(line, "")
+@@ -1022,6 +1133,7 @@ class LaLuneVpnService : VpnService() {
+             if (localFd.valid()) runCatching { Os.close(localFd) }
+             if (coreFd.valid()) runCatching { Os.close(coreFd) }
+             if (!ok) {
++                if (joreyLink == null) stopQaPhysicalStateSession()
+                 coreManager.stopCore()
+                 closePacketTransportLocked()
+             }
+@@ -1187,6 +1299,7 @@ class LaLuneVpnService : VpnService() {
+         revocationRequested = true
+         packetAdmission.revoke()
+         guardLease.cancelPending()
++        stopQaPhysicalStateSession()
+         // An actual revoke (including replacement by another VPN) must never
+         // get interpreted as a screen sleep and later re-establish the TUN.
+         scope.launch(Dispatchers.Main) { stopFlow() }
+@@ -1196,6 +1309,7 @@ class LaLuneVpnService : VpnService() {
+         if (stopping) return
+         stopping = true
+         packetAdmission.revoke()
++        stopQaPhysicalStateSession()
+         clearGuard()
+         isRunning = false
+         stopNetworkMonitoring()
+@@ -1233,6 +1347,7 @@ class LaLuneVpnService : VpnService() {
+         revocationRequested = true
+         packetAdmission.revoke()
+         isRunning = false
++        stopQaPhysicalStateSession()
+         stopNetworkMonitoring()
+         clearGuard()
+         unregisterReceiver(sleepReceiver)
+diff --git a/Backend/Android/Tests/LocalPhysicalStateQaSessionTest.java b/Backend/Android/Tests/LocalPhysicalStateQaSessionTest.java
+new file mode 100644
+index 0000000..7c13949
+--- /dev/null
++++ b/Backend/Android/Tests/LocalPhysicalStateQaSessionTest.java
+@@ -0,0 +1,75 @@
++package com.lalune.lalune;
++
++import java.io.File;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.atomic.AtomicReference;
++
++public final class LocalPhysicalStateQaSessionTest {
++    private static long checks;
++    private static void check(boolean value, String message) { checks++; if (!value) throw new AssertionError(message); }
++    private static String read(String path) throws Exception { return new String(Files.readAllBytes(new File(path).toPath()), StandardCharsets.US_ASCII); }
++    private static boolean state(String path, String name) throws Exception { return read(path).endsWith(" " + name + "\n"); }
++    private static long absent(LocalPhysicalStateQaSession q,long reg) throws Exception { return q.callback(reg,PhysicalNetworkObservation.State.ABSENT); }
++    private static void staleAndEvidence(File dir) throws Exception {
++        LocalPhysicalStateQaSession q = new LocalPhysicalStateQaSession(dir);
++        String path = q.activeRecordPath();
++        check(state(path,"UNKNOWN"),"initial record unknown");
++        check(q.callback(1,PhysicalNetworkObservation.State.ABSENT)==LocalPhysicalStateQaSession.NO_TICKET,"needs current registration");
++        long reg=q.beginRegistration(), cb=absent(q,reg);
++        check(cb>=0 && state(path,"UNKNOWN"),"callback alone not absence");
++        check(q.snapshot(reg,cb,0,true,0,0),"first complete empty requests second");
++        check(state(path,"UNKNOWN"),"first sample never publishes absence");
++        check(!q.snapshot(reg,cb,249,true,0,0),"insufficient confirmation interval");
++        check(state(path,"UNKNOWN"),"early second stays unknown");
++        cb=absent(q,reg); check(q.snapshot(reg,cb,100,true,0,0),"fresh first sample");
++        check(!q.snapshot(reg,cb,350,true,0,0),"second complete empty finishes");
++        check(state(path,"ABSENT"),"confirmed local absence");
++        check(!q.snapshot(reg,cb,351,true,1,0) && state(path,"ABSENT"),"finished confirmation ticket consumed");
++        check(q.callback(reg,PhysicalNetworkObservation.State.UNKNOWN)==LocalPhysicalStateQaSession.NO_TICKET,"unknown cancels prior absence");
++        check(state(path,"UNKNOWN"),"fresh unknown inherits original behavior");
++        check(!q.snapshot(reg,cb,999,true,0,0) && state(path,"UNKNOWN"),"stale confirmation can't reopen absence");
++        cb=absent(q,reg); check(!q.snapshot(reg,cb,1000,false,0,0),"incomplete rejected");
++        check(state(path,"UNKNOWN"),"incomplete remains unknown");
++        cb=absent(q,reg); check(!q.snapshot(reg,cb,1000,true,0,1),"uncertain rejected");
++        check(state(path,"UNKNOWN"),"non-internet/unknown physical not absence");
++        cb=absent(q,reg); check(!q.snapshot(reg,cb,1000,false,1,1),"known physical stops confirmation");
++        check(state(path,"PRESENT"),"visible physical no veto");
++        cb=absent(q,reg); check(q.snapshot(reg,cb,1000,true,0,0),"first fresh empty");
++        q.invalidateRegistration();
++        check(!q.snapshot(reg,cb,1300,true,0,0) && state(path,"UNKNOWN"),"old registration rejected");
++        long next=q.beginRegistration(); check(next!=reg,"registration tickets unique");
++        check(q.callback(reg,PhysicalNetworkObservation.State.ABSENT)==LocalPhysicalStateQaSession.NO_TICKET,"old callback ignored");
++        check(state(path,"UNKNOWN"),"old callback cannot veto");
++        cb=absent(q,next); check(q.snapshot(next,cb,1,true,0,0),"new first sample");
++        q.callback(next,PhysicalNetworkObservation.State.PRESENT);
++        check(!q.snapshot(next,cb,1000,true,0,0) && state(path,"PRESENT"),"handover invalidates pending absence");
++        q.stop(); check(q.activeRecordPath()==null && q.isStopped(),"terminal owner");
++        check(new File(path).isFile() && state(path,"STOPPED"),"terminal record retained");
++        check(q.callback(next,PhysicalNetworkObservation.State.PRESENT)==LocalPhysicalStateQaSession.NO_TICKET,"late callback after stop");
++        check(!q.snapshot(next,cb,10000,true,0,0),"late snapshot after stop");
++        check(q.beginRegistration()==LocalPhysicalStateQaSession.NO_TICKET,"stopped owner cannot restart");
++        q.invalidateRegistration(); q.stop();
++        LocalPhysicalStateQaSession newOwner=new LocalPhysicalStateQaSession(dir);String p2=newOwner.activeRecordPath();
++        check(!path.equals(p2)&&state(p2,"UNKNOWN")&&state(path,"STOPPED"),"new owner own fresh path");
++        newOwner.stop();
++    }
++    private static void race(File dir) throws Exception {
++        LocalPhysicalStateQaSession q=new LocalPhysicalStateQaSession(dir); String path=q.activeRecordPath();
++        long reg=q.beginRegistration(); long cb=absent(q,reg); check(q.snapshot(reg,cb,0,true,0,0),"race first empty");
++        CountDownLatch start=new CountDownLatch(1); AtomicReference<Throwable> error=new AtomicReference<>();
++        Thread publish=new Thread(()->{try{start.await();q.snapshot(reg,cb,300,true,0,0);}catch(Throwable e){error.compareAndSet(null,e);}});
++        Thread stop=new Thread(()->{try{start.await();q.stop();}catch(Throwable e){error.compareAndSet(null,e);}});
++        publish.start();stop.start();start.countDown();publish.join();stop.join();
++        check(error.get()==null && state(path,"STOPPED"),"stop wins terminal concurrent publication");
++        check(!q.snapshot(reg,cb,600,true,0,0),"post-stop snapshot cannot publish");
++    }
++    public static void main(String[] args) throws Exception {
++        check(!LocalPhysicalStateQaConfig.ENABLED,"production default disabled");
++        File dir=Files.createTempDirectory("ll-qa-local-state-test-").toFile();
++        try { staleAndEvidence(dir); for(int i=0;i<100;i++) race(dir); }
++        finally { File[] all=dir.listFiles();if(all!=null)for(File f:all)f.delete();dir.delete(); }
++        System.out.println("PASS: "+checks+" local session assertions; 100 snapshot/STOP races");
++    }
++}
+diff --git a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalNetworkGatePublisher.java b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalNetworkGatePublisher.java
+new file mode 100644
+index 0000000..c37cf66
+--- /dev/null
++++ b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalNetworkGatePublisher.java
+@@ -0,0 +1,86 @@
++package com.lalune.lalune;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.Objects;
++
++/**
++ * Local-only candidate: one generation-scoped record in a directory already
++ * private to the application. Does not discover networks, initiate work,
++ * change timers, authorize anything or modify the application's stop logic.
++ * A caller may publish ABSENT only from a trustworthy complete observation.
++ * No call sites are included. Keep a STOP record until owner exit is verified.
++ */
++public final class LocalNetworkGatePublisher {
++    public enum State { UNKNOWN, PRESENT, ABSENT }
++    public static final String MAGIC = "LL_LOCAL_NET_1";
++    private final File record;
++    private long revision = 0;
++    private State state = State.UNKNOWN;
++    private boolean stopped;
++
++    public LocalNetworkGatePublisher(File appPrivateDirectory) throws IOException {
++        File dir = Objects.requireNonNull(appPrivateDirectory).getCanonicalFile();
++        if (!dir.isDirectory()) throw new IOException("Missing existing private directory");
++        // Random generation-specific path chosen solely by the application.
++        record = File.createTempFile("ll-local-net-", ".state", dir);
++        try {
++            replace(0, State.UNKNOWN.name());
++        } catch (IOException e) {
++            record.delete();
++            throw e;
++        }
++    }
++
++    /** The owner may pass this path to a verified compatible local reader. */
++    public File record() { return record; }
++
++    /** True means a fresh record was atomically published (not a network action). */
++    public synchronized boolean publish(long observedRevision, State next) throws IOException {
++        Objects.requireNonNull(next);
++        if (stopped || observedRevision <= revision || observedRevision == Long.MAX_VALUE) return false;
++        replace(observedRevision, next.name());
++        revision = observedRevision;
++        state = next;
++        return true;
++    }
++
++    /** A locally latched terminal state; a failed write is reported, not hidden. */
++    public synchronized boolean stop() throws IOException {
++        if (stopped) return false;
++        stopped = true;
++        replace(revision + 1, "STOPPED");
++        return true;
++    }
++
++    public synchronized State observation() { return state; }
++    public synchronized boolean isStopped() { return stopped; }
++
++    /**
++     * API-25-compatible same-directory atomic rename; never fall back to
++     * truncation/rewrite. The parent directory must be application-private.
++     */
++    private void replace(long seq, String value) throws IOException {
++        File staging = File.createTempFile("ll-local-net-write-", ".tmp", record.getParentFile());
++        try {
++            byte[] data = (MAGIC + " " + seq + " " + value + "\n").getBytes(StandardCharsets.US_ASCII);
++            try (FileOutputStream stream = new FileOutputStream(staging)) {
++                stream.write(data);
++                stream.getFD().sync();
++            }
++            if (!staging.renameTo(record)) throw new IOException("Atomic record publication failed");
++        } finally {
++            staging.delete();
++        }
++    }
++
++    /** Strict and conservative state derivation from an already trusted physical snapshot. */
++    public static State classify(boolean authoritativeComplete, int knownPhysical, int uncertain) {
++        if (knownPhysical < 0 || uncertain < 0) throw new IllegalArgumentException("Invalid count");
++        if (knownPhysical > 0) return State.PRESENT;
++        if (!authoritativeComplete || uncertain > 0) return State.UNKNOWN;
++        return State.ABSENT;
++    }
++}
+diff --git a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalSnapshot.java b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalSnapshot.java
+new file mode 100644
+index 0000000..ef87a11
+--- /dev/null
++++ b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalSnapshot.java
+@@ -0,0 +1,73 @@
++package com.lalune.lalune;
++
++import android.net.ConnectivityManager;
++import android.net.Network;
++import android.net.NetworkCapabilities;
++import java.util.Arrays;
++import java.util.HashSet;
++import java.util.Set;
++
++/**
++ * Passive application-visible observation only. The caller must additionally
++ * require a current matching physical callback and a second fresh snapshot.
++ * A complete app-visible list is NOT proof of OS-wide network completeness.
++ */
++public final class LocalPhysicalSnapshot {
++    public static final class Evidence {
++        public final int knownInternetPhysical;
++        public final int uncertain;
++        public final boolean completeAppVisible;
++        private Evidence(int knownInternetPhysical, int uncertain, boolean completeAppVisible) {
++            this.knownInternetPhysical = knownInternetPhysical;
++            this.uncertain = uncertain;
++            this.completeAppVisible = completeAppVisible;
++        }
++    }
++
++    private static Evidence unknown() { return new Evidence(0, 1, false); }
++
++    /**
++     * No active probe, registration, bind, network request or state mutation.
++     * Require identical app-visible lists before/after, no null/duplicates.
++     * Unknown capabilities, ambiguous kinds and physical links without
++     * Internet capability are uncertain, not proof of no physical network.
++     */
++    @SuppressWarnings("deprecation")
++    public static Evidence capture(ConnectivityManager manager) {
++        if (manager == null) return unknown();
++        int known = 0, uncertain = 0;
++        try {
++            Network[] list = manager.getAllNetworks();
++            if (list == null) return unknown();
++            Set<Network> before = new HashSet<>(Arrays.asList(list));
++            if (before.contains(null) || before.size() != list.length) return unknown();
++            for (Network network : list) {
++                try {
++                    NetworkCapabilities caps = manager.getNetworkCapabilities(network);
++                    if (caps == null) { uncertain++; continue; }
++                    boolean vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
++                    boolean notVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
++                    if (vpn && !notVpn) continue;  // known VPN, no claim of hidden underlay
++                    if (vpn || !notVpn) { uncertain++; continue; }
++                    boolean physical = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
++                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
++                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
++                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH);
++                    if (physical && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) known++;
++                    else uncertain++; // non-INTERNET physical / new or ambiguous transport
++                } catch (RuntimeException e) {
++                    uncertain++;
++                }
++            }
++            Network[] end = manager.getAllNetworks();
++            if (end == null) return new Evidence(known, uncertain + 1, false);
++            Set<Network> after = new HashSet<>(Arrays.asList(end));
++            if (after.contains(null) || after.size() != end.length || !before.equals(after)) {
++                return new Evidence(known, uncertain + 1, false);
++            }
++            return new Evidence(known, uncertain, uncertain == 0);
++        } catch (RuntimeException e) {
++            return unknown();
++        }
++    }
++}
+diff --git a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaConfig.java b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaConfig.java
+new file mode 100644
+index 0000000..4df1576
+--- /dev/null
++++ b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaConfig.java
+@@ -0,0 +1,7 @@
++package com.lalune.lalune;
++
++/** Dedicated QA source opt-in only. Production/default builds never activate it. */
++public final class LocalPhysicalStateQaConfig {
++    private LocalPhysicalStateQaConfig() {}
++    public static final boolean ENABLED = false;
++}
+diff --git a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaSession.java b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaSession.java
+new file mode 100644
+index 0000000..ae0283a
+--- /dev/null
++++ b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaSession.java
+@@ -0,0 +1,140 @@
++package com.lalune.lalune;
++
++import java.io.File;
++import java.io.IOException;
++import java.util.Objects;
++
++/**
++ * Local-only QA file owner. Per service generation; registration/callback
++ * tickets prevent stale local events from publishing to this generation.
++ * No operation is scheduled, allowed or resumed by this object.
++ */
++public final class LocalPhysicalStateQaSession {
++    public static final long NO_TICKET = -1;
++    public static final long ABSENCE_CONFIRMATION_MS = 250;
++    private final LocalNetworkGatePublisher publisher;
++    private long registration;
++    private long callbackRevision;
++    private long publicationRevision;
++    private long firstEmptyMs = -1;
++    private boolean registered;
++    private boolean pendingConfirmation;
++    private boolean stopped;
++    private PhysicalNetworkObservation.State callbackState = PhysicalNetworkObservation.State.UNKNOWN;
++    private LocalNetworkGatePublisher.State published = LocalNetworkGatePublisher.State.UNKNOWN;
++
++    public LocalPhysicalStateQaSession(File existingPrivateDir) throws IOException {
++        publisher = new LocalNetworkGatePublisher(existingPrivateDir);
++    }
++
++    /** One unique state path for this local child generation; never remove while it may exist. */
++    public synchronized String activeRecordPath() {
++        return stopped ? null : publisher.record().getAbsolutePath();
++    }
++
++    public synchronized long beginRegistration() throws IOException {
++        if (stopped) return NO_TICKET;
++        registration++;
++        registered = true;
++        invalidateObservation();
++        return registration;
++    }
++
++    public synchronized void invalidateRegistration() throws IOException {
++        if (stopped) return;
++        registered = false;
++        registration++;
++        invalidateObservation();
++    }
++
++    private void invalidateObservation() throws IOException {
++        callbackRevision++;
++        callbackState = PhysicalNetworkObservation.State.UNKNOWN;
++        pendingConfirmation = false;
++        firstEmptyMs = -1;
++        publish(LocalNetworkGatePublisher.State.UNKNOWN);
++    }
++
++    /**
++     * Return a confirmation ticket only for current-registration ABSENT.
++     * Each callback supersedes any older pending app-visible observation.
++     */
++    public synchronized long callback(long registrationTicket, PhysicalNetworkObservation.State state)
++            throws IOException {
++        Objects.requireNonNull(state);
++        if (!isCurrentRegistration(registrationTicket)) return NO_TICKET;
++        callbackRevision++;
++        callbackState = state;
++        pendingConfirmation = state == PhysicalNetworkObservation.State.ABSENT;
++        firstEmptyMs = -1;
++        if (state == PhysicalNetworkObservation.State.PRESENT) {
++            publish(LocalNetworkGatePublisher.State.PRESENT);
++            return NO_TICKET;
++        }
++        // ABSENT from callback alone is deliberately not enough.
++        publish(LocalNetworkGatePublisher.State.UNKNOWN);
++        return state == PhysicalNetworkObservation.State.ABSENT ? callbackRevision : NO_TICKET;
++    }
++
++    /**
++     * Current callback ABSENT + two complete app-visible empty snapshots,
++     * separated by monotonic time. Any ambiguity cancels confirmation.
++     * True requests a second passive snapshot, never a network operation.
++     */
++    public synchronized boolean snapshot(long registrationTicket, long callbackTicket, long elapsedMs,
++            boolean completeAppVisible, int knownInternetPhysical, int uncertain) throws IOException {
++        if (!isCurrentRegistration(registrationTicket) || callbackTicket != callbackRevision || !pendingConfirmation
++                || callbackState != PhysicalNetworkObservation.State.ABSENT || elapsedMs < 0) return false;
++        if (knownInternetPhysical < 0 || uncertain < 0) throw new IllegalArgumentException("Invalid count");
++        if (knownInternetPhysical > 0) {
++            pendingConfirmation = false;
++            firstEmptyMs = -1;
++            // Publish PRESENT, never veto a known visible physical route.
++            publish(LocalNetworkGatePublisher.State.PRESENT);
++            return false;
++        }
++        if (!completeAppVisible || uncertain != 0) {
++            pendingConfirmation = false;
++            firstEmptyMs = -1;
++            publish(LocalNetworkGatePublisher.State.UNKNOWN);
++            return false;
++        }
++        if (firstEmptyMs < 0) {
++            firstEmptyMs = elapsedMs;
++            publish(LocalNetworkGatePublisher.State.UNKNOWN);
++            return true;
++        }
++        if (elapsedMs < firstEmptyMs || elapsedMs - firstEmptyMs < ABSENCE_CONFIRMATION_MS) {
++            pendingConfirmation = false;
++            firstEmptyMs = -1;
++            publish(LocalNetworkGatePublisher.State.UNKNOWN);
++            return false; // no unbounded polling
++        }
++        pendingConfirmation = false;
++        publish(LocalNetworkGatePublisher.State.ABSENT);
++        return false;
++    }
++
++    private boolean isCurrentRegistration(long ticket) {
++        return !stopped && registered && ticket == registration;
++    }
++
++    private void publish(LocalNetworkGatePublisher.State value) throws IOException {
++        if (published != value) {
++            if (!publisher.publish(++publicationRevision, value)) throw new IOException("Local QA record refused");
++            published = value;
++        }
++    }
++
++    /** Terminal for this generation, even if record publication fails. */
++    public synchronized void stop() throws IOException {
++        if (stopped) return;
++        stopped = true;
++        registered = false;
++        pendingConfirmation = false;
++        firstEmptyMs = -1;
++        publisher.stop();
++    }
++
++    public synchronized boolean isStopped() { return stopped; }
++}
