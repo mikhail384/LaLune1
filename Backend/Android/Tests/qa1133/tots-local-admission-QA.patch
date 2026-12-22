@@ -1,0 +1,406 @@
+--- a/tots-android/src/main.rs
++++ b/tots-android/src/main.rs
+@@ -1,4 +1,6 @@
+ mod bootstrap;
++mod local_offline_gate;
++mod local_admission;
+ mod tun_io;
+ mod workers;
+ 
+@@ -122,11 +124,13 @@
+         }
+     }
+ 
+-    let (manager, inbound) = WorkerManager::start(
++    let local_state_file = std::env::var_os("LALUNE_LOCAL_PHYSICAL_STATE_FILE").map(std::path::PathBuf::from);
++    let (manager, inbound) = WorkerManager::start_with_local_admission(
+         cfg.clone(),
+         args.n,
+         args.relay_only,
+         args.workers_percent.as_deref(),
++        local_state_file,
+     )
+     .await?;
+     if args.probe_only {
+--- a/tots-android/src/workers.rs
++++ b/tots-android/src/workers.rs
+@@ -1,4 +1,5 @@
+ use crate::bootstrap::{BootstrapPool, VK_WORKERS_PER_BOOTSTRAP};
++use crate::local_admission::{self, LocalAdmission};
+ use anyhow::{anyhow, Context, Result};
+ use portable_atomic::AtomicU64;
+ use std::{
+@@ -252,6 +253,18 @@
+         workers: usize,
+         relay_only: bool,
+         workers_percent: Option<&str>,
++    ) -> Result<(Arc<Self>, mpsc::Receiver<Vec<u8>>)> {
++        Self::start_with_local_admission(cfg, workers, relay_only, workers_percent, None).await
++    }
++
++    /// The optional app-private state can only suppress fresh local work.
++    /// It does not change the existing worker policy or acquire anything.
++    pub async fn start_with_local_admission(
++        cfg: ConnectionConfig,
++        workers: usize,
++        relay_only: bool,
++        workers_percent: Option<&str>,
++        local_state_file: Option<std::path::PathBuf>,
+     ) -> Result<(Arc<Self>, mpsc::Receiver<Vec<u8>>)> {
+         validate_worker_request(&cfg, workers)?;
+         let provider_orders = worker_provider_orders(&cfg, workers, workers_percent)?;
+@@ -295,7 +308,12 @@
+             stats: Arc::new(TrafficStats::default()),
+         });
+         let startup_gate = Arc::new(Semaphore::new(STARTUP_PARALLELISM));
+-        let mut handles = Vec::with_capacity(workers);
++        let (local_admission, observer) =
++            local_admission::start(local_state_file, shutdown_rx.clone());
++        let mut handles = Vec::with_capacity(workers + if observer.is_some() { 1 } else { 0 });
++        if let Some(observer) = observer {
++            handles.push(observer);
++        }
+         for ((slot, receiver), providers) in manager
+             .slots
+             .iter()
+@@ -308,6 +326,7 @@
+                 crypto.clone(),
+                 bootstraps.clone(),
+                 startup_gate.clone(),
++                local_admission.clone(),
+                 providers,
+                 slot,
+                 receiver,
+@@ -673,6 +692,7 @@
+     crypto: PacketCrypto,
+     bootstraps: Arc<BootstrapPool>,
+     startup_gate: Arc<Semaphore>,
++    mut local_admission: LocalAdmission,
+     providers: Vec<ProviderName>,
+     slot: Arc<WorkerSlot>,
+     mut outbound_rx: mpsc::Receiver<OutboundPacket>,
+@@ -697,6 +717,9 @@
+     );
+     loop {
+         if *shutdown.borrow() {
++            break;
++        }
++        if !local_admission.wait(&mut shutdown).await {
+             break;
+         }
+         let provider = select_provider(&providers, failures);
+@@ -721,6 +744,13 @@
+                 continue;
+             }
+         };
++        // The original scheduler permit was acquired normally. Re-check
++        // physical absence immediately before starting new work; releasing a
++        // permit here neither resets retry accounting nor skips a cooldown.
++        if !local_admission.permits_now(&shutdown) {
++            drop(permit);
++            continue;
++        }
+         let connected = connect_path(
+             &cfg,
+             provider,
+--- /dev/null
++++ b/tots-android/src/local_admission.rs
+@@ -0,0 +1,124 @@
++//! Optional local-only gate. The original scheduler, backoff, limits and
++//! authorization remain authoritative. No new operation is initiated here.
++use crate::local_offline_gate::{LocalObservationGate, SingleLocalReader, State};
++use std::{path::PathBuf, time::Duration};
++use tokio::{sync::watch, task::JoinHandle};
++
++#[derive(Clone)]
++pub(crate) struct LocalAdmission {
++    gate: LocalObservationGate,
++    changed: watch::Receiver<u64>,
++}
++
++impl LocalAdmission {
++    pub(crate) fn permits_now(&self, shutdown: &watch::Receiver<bool>) -> bool {
++        self.gate.permits(true, true, !*shutdown.borrow())
++    }
++
++    pub(crate) async fn wait(&mut self, shutdown: &mut watch::Receiver<bool>) -> bool {
++        loop {
++            if *shutdown.borrow() || self.gate.state() == State::Stopped {
++                return false;
++            }
++            if self.permits_now(shutdown) {
++                return true;
++            }
++            tokio::select! {
++                update = self.changed.changed() => {
++                    if update.is_err() { return false; }
++                },
++                update = shutdown.changed() => {
++                    if update.is_err() || *shutdown.borrow() { return false; }
++                }
++            }
++        }
++    }
++}
++
++/// Exactly one bounded file reader for the entire local child process.
++/// Omitting the path preserves previous behavior (no reader or new waiting).
++pub(crate) fn start(
++    path: Option<PathBuf>,
++    mut shutdown: watch::Receiver<bool>,
++) -> (LocalAdmission, Option<JoinHandle<()>>) {
++    let (tx, rx) = watch::channel(0u64);
++    let Some(path) = path.filter(|p| {
++        p.is_file()
++            && p.file_name()
++                .and_then(|n| n.to_str())
++                .map_or(false, |n| n.starts_with("ll-local-net-") && n.ends_with(".state"))
++    }) else {
++        return (LocalAdmission { gate: LocalObservationGate::disabled(), changed: rx }, None);
++    };
++    let mut reader = SingleLocalReader::new(path);
++    let gate = reader.shared_gate();
++    // Read the generation record before any worker is launched.
++    let _ = reader.refresh();
++    tracing::info!("local offline admission observer initialized (QA)");
++    let mut previous = gate.state();
++    let admission = LocalAdmission { gate: gate.clone(), changed: rx };
++    let observer = tokio::spawn(async move {
++        loop {
++            if *shutdown.borrow() || gate.state() == State::Stopped { break; }
++            tokio::select! {
++                _ = tokio::time::sleep(Duration::from_millis(500)) => {
++                    if reader.refresh().unwrap_or(false) {
++                        let current = gate.state();
++                        if current != previous {
++                            previous = current;
++                            tracing::info!(?current, "local physical admission state");
++                        }
++                        tx.send_modify(|value| *value = value.wrapping_add(1));
++                    }
++                },
++                update = shutdown.changed() => {
++                    if update.is_err() || *shutdown.borrow() { break; }
++                }
++            }
++        }
++        // Losing this observer never grants a blocked operation.
++    });
++    (admission, Some(observer))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++
++    #[tokio::test]
++    async fn disabled_accepts_only_existing_operation() {
++        let (stop, rx) = watch::channel(false);
++        let (mut client, observer) = start(None, rx.clone());
++        assert!(observer.is_none());
++        let mut cancel = rx;
++        assert!(client.wait(&mut cancel).await);
++        assert!(client.permits_now(&cancel));
++        stop.send_replace(true);
++        assert!(!client.wait(&mut cancel).await);
++    }
++
++    #[tokio::test]
++    async fn one_local_record_pauses_and_stop_remains_terminal() {
++        let dir = std::env::temp_dir().join(format!(
++            "ll-local-gate-test-{}", uuid::Uuid::new_v4()
++        ));
++        fs::create_dir(&dir).unwrap();
++        let file = dir.join("ll-local-net-synthetic.state");
++        fs::write(&file, "LL_LOCAL_NET_1 0 ABSENT\n").unwrap();
++        let (stop, rx) = watch::channel(false);
++        let (mut client, observer) = start(Some(file.clone()), rx.clone());
++        let mut cancel = rx;
++        assert!(!client.permits_now(&cancel));
++        assert!(tokio::time::timeout(Duration::from_millis(100), client.wait(&mut cancel)).await.is_err());
++        fs::write(&file, "LL_LOCAL_NET_1 1 PRESENT\n").unwrap();
++        assert!(tokio::time::timeout(Duration::from_secs(3), client.wait(&mut cancel)).await.unwrap());
++        assert!(client.permits_now(&cancel));
++        fs::write(&file, "LL_LOCAL_NET_1 2 STOPPED\n").unwrap();
++        tokio::time::timeout(Duration::from_secs(3), observer.unwrap()).await.unwrap().unwrap();
++        assert!(!client.wait(&mut cancel).await);
++        stop.send_replace(true);
++        fs::remove_file(file).unwrap();
++        fs::remove_dir(dir).unwrap();
++    }
++}
+--- /dev/null
++++ b/tots-android/src/local_offline_gate.rs
+@@ -0,0 +1,171 @@
++//! Candidate generic local observation adapter, deliberately **not linked** to
++//! any worker or runtime. No network calls, retry scheduling, rate limiting,
++//! provider handling, or acquired-session manipulation.
++use std::{
++    fs::File,
++    io::{self, Read},
++    path::PathBuf,
++    sync::{Arc, Mutex},
++};
++
++#[derive(Debug, Copy, Clone, PartialEq, Eq)]
++pub enum State {
++    Unknown,
++    Present,
++    Absent,
++    Stopped,
++}
++
++#[derive(Debug)]
++struct Snapshot {
++    revision: Option<i64>,
++    state: State,
++}
++
++fn parse_record(bytes: &[u8]) -> Option<(i64, State)> {
++    if bytes.len() > 128 || !bytes.is_ascii() {
++        return None;
++    }
++    let body = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
++    let mut parts = body.split(' ');
++    if parts.next()? != "LL_LOCAL_NET_1" {
++        return None;
++    }
++    let number = parts.next()?;
++    if number.is_empty()
++        || !number.bytes().all(|b| b.is_ascii_digit())
++        || (number.len() > 1 && number.starts_with('0'))
++    {
++        return None;
++    }
++    let revision = number.parse::<i64>().ok()?;
++    let state = match parts.next()? {
++        "UNKNOWN" => State::Unknown,
++        "PRESENT" => State::Present,
++        "ABSENT" => State::Absent,
++        "STOPPED" => State::Stopped,
++        _ => return None,
++    };
++    if parts.next().is_some() {
++        return None;
++    }
++    Some((revision, state))
++}
++
++/// Workers only hold a shared snapshot, not an open file or reader.
++#[derive(Clone, Debug)]
++pub struct LocalObservationGate {
++    snapshot: Arc<Mutex<Snapshot>>,
++}
++
++impl Default for LocalObservationGate {
++    fn default() -> Self {
++        Self::disabled()
++    }
++}
++
++impl LocalObservationGate {
++    /// Default is observer absent / unknown. Never authorizes anything.
++    pub fn disabled() -> Self {
++        Self {
++            snapshot: Arc::new(Mutex::new(Snapshot {
++                revision: None,
++                state: State::Unknown,
++            })),
++        }
++    }
++
++    pub fn permits(
++        &self,
++        original_permit: bool,
++        original_deadline_reached: bool,
++        owner_current: bool,
++    ) -> bool {
++        if !original_permit || !original_deadline_reached || !owner_current {
++            return false;
++        }
++        match self.snapshot.lock() {
++            Ok(guard) => !matches!(guard.state, State::Absent | State::Stopped),
++            // Internal local failure cannot mint an operation.
++            Err(_) => false,
++        }
++    }
++
++    pub(crate) fn state(&self) -> State {
++        match self.snapshot.lock() {
++            Ok(guard) => guard.state,
++            Err(_) => State::Stopped,
++        }
++    }
++
++    fn accept(&self, bytes: &[u8]) -> bool {
++        let Some((revision, state)) = parse_record(bytes) else {
++            return false;
++        };
++        let Ok(mut guard) = self.snapshot.lock() else {
++            return false;
++        };
++        if guard.state == State::Stopped
++            || guard.revision.map_or(false, |prev| revision <= prev)
++        {
++            return false;
++        }
++        guard.revision = Some(revision);
++        guard.state = state;
++        true
++    }
++}
++
++/// Exactly one reader per generation. Construction is intentionally explicit;
++/// no environment variable or executable entry point activates it. A trusted
++/// local owner supplies a unique path in its application-private directory.
++pub struct SingleLocalReader {
++    path: PathBuf,
++    gate: LocalObservationGate,
++}
++
++impl SingleLocalReader {
++    pub fn new(path: PathBuf) -> Self {
++        Self {
++            path,
++            gate: LocalObservationGate::disabled(),
++        }
++    }
++
++    pub fn shared_gate(&self) -> LocalObservationGate {
++        self.gate.clone()
++    }
++
++    /// The existing host may schedule this one bounded read on a local IO
++    /// executor. Missing/corrupt/stale publications do not erase a known state.
++    /// No worker calls this method; no reader task is begun by this module.
++    pub fn refresh(&mut self) -> io::Result<bool> {
++        let mut bytes = Vec::with_capacity(129);
++        File::open(&self.path)?.take(129).read_to_end(&mut bytes)?;
++        Ok(self.gate.accept(&bytes))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn unchanged_original_policy_and_terminal_stop() {
++        let gate = LocalObservationGate::disabled();
++        assert!(gate.permits(true, true, true));
++        assert!(!gate.permits(false, true, true));
++        assert!(!gate.permits(true, false, true));
++        assert!(!gate.permits(true, true, false));
++        assert!(gate.accept(b"LL_LOCAL_NET_1 1 ABSENT\n"));
++        assert!(!gate.permits(true, true, true));
++        assert!(!gate.accept(b"LL_LOCAL_NET_1 0 PRESENT\n"));
++        assert!(!gate.accept(b"LL_LOCAL_NET_1 1 PRESENT\n"));
++        assert!(!gate.accept(b"LL_LOCAL_NET_1 2 PRESENT\nextra\n"));
++        assert!(!gate.permits(true, true, true));
++        assert!(gate.accept(b"LL_LOCAL_NET_1 2 UNKNOWN\n"));
++        assert!(gate.permits(true, true, true));
++        assert!(gate.accept(b"LL_LOCAL_NET_1 3 STOPPED\n"));
++        assert!(!gate.accept(b"LL_LOCAL_NET_1 4 PRESENT\n"));
++        assert!(!gate.permits(true, true, true));
++    }
++}
