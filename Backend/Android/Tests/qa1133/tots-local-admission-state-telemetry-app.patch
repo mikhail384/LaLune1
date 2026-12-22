@@ -1,0 +1,170 @@
+diff --git a/Backend/Android/LaLuneVpnService.kt b/Backend/Android/LaLuneVpnService.kt
+index 6043ca6..312c205 100644
+--- a/Backend/Android/LaLuneVpnService.kt
++++ b/Backend/Android/LaLuneVpnService.kt
+@@ -300,7 +300,11 @@ class LaLuneVpnService : VpnService() {
+         synchronized(physicalObservationLock) {
+             if (!isRunning || stopping || revocationRequested) return
+             stopQaPhysicalStateSessionLocked()
+-            qaPhysicalStateSession = runCatching { LocalPhysicalStateQaSession(filesDir) }
++            qaPhysicalStateSession = runCatching {
++                LocalPhysicalStateQaSession(filesDir) { message ->
++                    Log.i(TAG, "$message elapsed_ms=${android.os.SystemClock.elapsedRealtime()}")
++                }
++            }
+                 .onFailure { Log.w(TAG, "local QA physical state unavailable") }.getOrNull()
+         }
+     }
+diff --git a/Backend/Android/Tests/LocalPhysicalStateTelemetryTest.java b/Backend/Android/Tests/LocalPhysicalStateTelemetryTest.java
+new file mode 100644
+index 0000000..b3e752d
+--- /dev/null
++++ b/Backend/Android/Tests/LocalPhysicalStateTelemetryTest.java
+@@ -0,0 +1,58 @@
++package com.lalune.lalune;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.List;
++
++public final class LocalPhysicalStateTelemetryTest {
++    private static int checks;
++    private static void check(boolean yes, String message) { checks++; if (!yes) throw new AssertionError(message); }
++    private static String read(File f) throws Exception { return new String(Files.readAllBytes(f.toPath()), StandardCharsets.US_ASCII); }
++    private static void boundedAndCorrect(File d) throws Exception {
++        List<String> logs = new ArrayList<>();
++        LocalNetworkGatePublisher p = new LocalNetworkGatePublisher(d, logs::add);
++        check(logs.size()==1 && logs.get(0).equals("local QA physical publication revision=0 state=UNKNOWN"),"initial published record logged");
++        for (int rev=1; rev<=100; rev++) {
++            LocalNetworkGatePublisher.State next = (rev % 2 == 0) ? LocalNetworkGatePublisher.State.PRESENT : LocalNetworkGatePublisher.State.ABSENT;
++            check(p.publish(rev, next), "original publication succeeds");
++            check(read(p.record()).equals("LL_LOCAL_NET_1 " + rev + " " + next.name() + "\n"), "file unchanged by diagnostics");
++        }
++        check(logs.size()==65, "64 nonterminal records and one limit notice");
++        check(logs.get(63).equals("local QA physical publication revision=63 state=ABSENT"), "last bounded record");
++        check(logs.get(64).equals("local QA physical publication log limit reached"), "single limit notice");
++        check(!p.publish(99,LocalNetworkGatePublisher.State.PRESENT) && logs.size()==65,"stale reject not logged as accepted");
++        check(p.stop() && read(p.record()).equals("LL_LOCAL_NET_1 101 STOPPED\n"),"original terminal record");
++        check(logs.size()==66 && logs.get(65).equals("local QA physical publication revision=101 state=STOPPED"),"terminal logged beyond limit");
++        check(!p.stop() && logs.size()==66,"terminal idempotent");
++        for(String event:logs) check(event.indexOf('/')<0 && !event.contains(p.record().getName()),"no path or filename");
++        p.record().delete();
++    }
++    private static void loggerFailure(File d) throws Exception {
++        LocalNetworkGatePublisher p = new LocalNetworkGatePublisher(d, ignored -> {throw new IllegalStateException("synthetic logger failure");});
++        check(read(p.record()).equals("LL_LOCAL_NET_1 0 UNKNOWN\n"), "constructor diagnostics failure irrelevant");
++        check(p.publish(1,LocalNetworkGatePublisher.State.ABSENT),"publish unaffected by logger failure");
++        check(read(p.record()).equals("LL_LOCAL_NET_1 1 ABSENT\n"),"bytes committed");
++        check(p.stop() && read(p.record()).equals("LL_LOCAL_NET_1 2 STOPPED\n"),"terminal unaffected by logger failure");
++        p.record().delete();
++    }
++    private static void noSuccessfulLogOnWriteFailure(File d) throws Exception {
++        List<String> logs = new ArrayList<>();
++        LocalNetworkGatePublisher p = new LocalNetworkGatePublisher(d, logs::add);
++        File destination=p.record();
++        check(destination.delete() && destination.mkdir(),"synthetic destination obstruction");
++        File child=new File(destination,"local-test");
++        check(child.createNewFile(),"nonempty obstruction");
++        try { p.publish(1,LocalNetworkGatePublisher.State.PRESENT); throw new AssertionError("expected atomic replacement failure"); }
++        catch(IOException expected) { check(logs.size()==1,"failed publication not logged as committed"); }
++        child.delete();destination.delete();
++    }
++    public static void main(String[] args) throws Exception {
++        File d=Files.createTempDirectory("ll-telemetry-local-test-").toFile();
++        try { boundedAndCorrect(d);loggerFailure(d);noSuccessfulLogOnWriteFailure(d); }
++        finally { File[] all=d.listFiles();if(all!=null)for(File f:all)f.delete();d.delete(); }
++        System.out.println("PASS: "+checks+" local record logging assertions");
++    }
++}
+diff --git a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalNetworkGatePublisher.java b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalNetworkGatePublisher.java
+index c37cf66..01670f3 100644
+--- a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalNetworkGatePublisher.java
++++ b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalNetworkGatePublisher.java
+@@ -16,18 +16,30 @@ import java.util.Objects;
+ public final class LocalNetworkGatePublisher {
+     public enum State { UNKNOWN, PRESENT, ABSENT }
+     public static final String MAGIC = "LL_LOCAL_NET_1";
++    /** Optional local-only, bounded QA telemetry. Never participates in publication. */
++    @FunctionalInterface public interface DiagnosticSink { void message(String line); }
++    private static final int NONTERMINAL_LOG_BUDGET = 64;
+     private final File record;
++    private final DiagnosticSink diagnostics;
++    private int diagnosticCount;
++    private boolean diagnosticLimitReported;
+     private long revision = 0;
+     private State state = State.UNKNOWN;
+     private boolean stopped;
+ 
+     public LocalNetworkGatePublisher(File appPrivateDirectory) throws IOException {
++        this(appPrivateDirectory, null);
++    }
++
++    public LocalNetworkGatePublisher(File appPrivateDirectory, DiagnosticSink diagnostics) throws IOException {
++        this.diagnostics = diagnostics;
+         File dir = Objects.requireNonNull(appPrivateDirectory).getCanonicalFile();
+         if (!dir.isDirectory()) throw new IOException("Missing existing private directory");
+         // Random generation-specific path chosen solely by the application.
+         record = File.createTempFile("ll-local-net-", ".state", dir);
+         try {
+             replace(0, State.UNKNOWN.name());
++            recordDiagnostic(0, State.UNKNOWN.name());
+         } catch (IOException e) {
+             record.delete();
+             throw e;
+@@ -44,6 +56,7 @@ public final class LocalNetworkGatePublisher {
+         replace(observedRevision, next.name());
+         revision = observedRevision;
+         state = next;
++        recordDiagnostic(observedRevision, next.name());
+         return true;
+     }
+ 
+@@ -52,9 +65,27 @@ public final class LocalNetworkGatePublisher {
+         if (stopped) return false;
+         stopped = true;
+         replace(revision + 1, "STOPPED");
++        recordDiagnostic(revision + 1, "STOPPED");
+         return true;
+     }
+ 
++    // Successful atomic publication only. Revisions and fixed state labels are
++    // non-secret; never log the file path, profile, endpoint or raw record.
++    private void recordDiagnostic(long seq, String value) {
++        if (diagnostics == null) return;
++        try {
++            if ("STOPPED".equals(value) || diagnosticCount < NONTERMINAL_LOG_BUDGET) {
++                if (!"STOPPED".equals(value)) diagnosticCount++;
++                diagnostics.message("local QA physical publication revision=" + seq + " state=" + value);
++            } else if (!diagnosticLimitReported) {
++                diagnosticLimitReported = true;
++                diagnostics.message("local QA physical publication log limit reached");
++            }
++        } catch (RuntimeException ignored) {
++            // A failed logger must not change the result of an already committed write.
++        }
++    }
++
+     public synchronized State observation() { return state; }
+     public synchronized boolean isStopped() { return stopped; }
+ 
+diff --git a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaSession.java b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaSession.java
+index ae0283a..e90dc94 100644
+--- a/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaSession.java
++++ b/Frontend/android/app/src/main/java/com/lalune/lalune/LocalPhysicalStateQaSession.java
+@@ -24,7 +24,12 @@ public final class LocalPhysicalStateQaSession {
+     private LocalNetworkGatePublisher.State published = LocalNetworkGatePublisher.State.UNKNOWN;
+ 
+     public LocalPhysicalStateQaSession(File existingPrivateDir) throws IOException {
+-        publisher = new LocalNetworkGatePublisher(existingPrivateDir);
++        this(existingPrivateDir, null);
++    }
++
++    public LocalPhysicalStateQaSession(File existingPrivateDir,
++            LocalNetworkGatePublisher.DiagnosticSink diagnostics) throws IOException {
++        publisher = new LocalNetworkGatePublisher(existingPrivateDir, diagnostics);
+     }
+ 
+     /** One unique state path for this local child generation; never remove while it may exist. */
