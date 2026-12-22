@@ -1,0 +1,144 @@
+diff --git a/tots-android/src/local_admission.rs b/tots-android/src/local_admission.rs
+index c74afca..3049698 100644
+--- a/tots-android/src/local_admission.rs
++++ b/tots-android/src/local_admission.rs
+@@ -1,6 +1,6 @@
+ //! Optional local-only gate. The original scheduler, backoff, limits and
+ //! authorization remain authoritative. No new operation is initiated here.
+-use crate::local_offline_gate::{LocalObservationGate, SingleLocalReader, State};
++use crate::local_offline_gate::{LocalObservationGate, RecordDiagnostic, RecordLogBudget, SingleLocalReader, State};
+ use std::{path::PathBuf, time::Duration};
+ use tokio::{sync::watch, task::JoinHandle};
+ 
+@@ -35,6 +35,16 @@ impl LocalAdmission {
+     }
+ }
+ 
++fn log_accepted_record(gate: &LocalObservationGate, budget: &mut RecordLogBudget) {
++    match budget.next(gate.accepted_record()) {
++        Some(RecordDiagnostic::Record(revision, current)) =>
++            tracing::info!(revision, ?current, "local physical accepted record (QA)"),
++        Some(RecordDiagnostic::LimitReached) =>
++            tracing::info!("local physical accepted record log limit reached (QA)"),
++        None => (),
++    }
++}
++
+ /// Exactly one bounded file reader for the entire local child process.
+ /// Omitting the path preserves previous behavior (no reader or new waiting).
+ pub(crate) fn start(
+@@ -53,8 +63,10 @@ pub(crate) fn start(
+     let mut reader = SingleLocalReader::new(path);
+     let gate = reader.shared_gate();
+     // Read the generation record before any worker is launched.
+-    let _ = reader.refresh();
++    let initial_accepted = reader.refresh().unwrap_or(false);
+     tracing::info!("local offline admission observer initialized (QA)");
++    let mut record_log_budget = RecordLogBudget::default();
++    if initial_accepted { log_accepted_record(&gate, &mut record_log_budget); }
+     let mut previous = gate.state();
+     let admission = LocalAdmission { gate: gate.clone(), changed: rx };
+     let observer = tokio::spawn(async move {
+@@ -63,6 +75,7 @@ pub(crate) fn start(
+             tokio::select! {
+                 _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                     if reader.refresh().unwrap_or(false) {
++                        log_accepted_record(&gate, &mut record_log_budget);
+                         let current = gate.state();
+                         if current != previous {
+                             previous = current;
+diff --git a/tots-android/src/local_offline_gate.rs b/tots-android/src/local_offline_gate.rs
+index e2a78f9..8d1d616 100644
+--- a/tots-android/src/local_offline_gate.rs
++++ b/tots-android/src/local_offline_gate.rs
+@@ -91,6 +91,13 @@ impl LocalObservationGate {
+         }
+     }
+ 
++    /// Read-only accepted record metadata for QA diagnostics only. The reader
++    /// calls this after refresh returned true; this cannot grant admission.
++    pub(crate) fn accepted_record(&self) -> Option<(i64, State)> {
++        let guard = self.snapshot.lock().ok()?;
++        guard.revision.map(|revision| (revision, guard.state))
++    }
++
+     pub(crate) fn state(&self) -> State {
+         match self.snapshot.lock() {
+             Ok(guard) => guard.state,
+@@ -116,6 +123,41 @@ impl LocalObservationGate {
+     }
+ }
+ 
++/// New QA-only record log budget. Existing admission state/logging is unchanged.
++/// At most 64 nonterminal records, one limit notice, and one terminal record.
++#[derive(Debug, Copy, Clone, PartialEq, Eq)]
++pub(crate) enum RecordDiagnostic {
++    Record(i64, State),
++    LimitReached,
++}
++
++#[derive(Default)]
++pub(crate) struct RecordLogBudget {
++    count: u8,
++    limit_reported: bool,
++    terminal_reported: bool,
++}
++
++impl RecordLogBudget {
++    pub(crate) fn next(&mut self, record: Option<(i64, State)>) -> Option<RecordDiagnostic> {
++        let (revision, current) = record?;
++        if self.terminal_reported { return None; }
++        if current == State::Stopped {
++            self.terminal_reported = true;
++            return Some(RecordDiagnostic::Record(revision, current));
++        }
++        if self.count < 64 {
++            self.count += 1;
++            Some(RecordDiagnostic::Record(revision, current))
++        } else if !self.limit_reported {
++            self.limit_reported = true;
++            Some(RecordDiagnostic::LimitReached)
++        } else {
++            None
++        }
++    }
++}
++
+ /// Exactly one reader per generation. Construction is intentionally explicit;
+ /// no environment variable or executable entry point activates it. A trusted
+ /// local owner supplies a unique path in its application-private directory.
+@@ -149,6 +191,34 @@ impl SingleLocalReader {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn diagnostics_only_tracks_accepted_revisions_and_is_bounded() {
++        let gate = LocalObservationGate::disabled();
++        let mut budget = RecordLogBudget::default();
++        assert_eq!(gate.accepted_record(), None);
++        assert_eq!(budget.next(gate.accepted_record()), None);
++        assert!(gate.accept(b"LL_LOCAL_NET_1 0 ABSENT\n"));
++        assert_eq!(gate.accepted_record(), Some((0, State::Absent)));
++        assert_eq!(budget.next(gate.accepted_record()), Some(RecordDiagnostic::Record(0, State::Absent)));
++        assert!(!gate.accept(b"LL_LOCAL_NET_1 0 PRESENT\n"));
++        assert!(!gate.permits(true, true, true));
++        for rev in 1..64 {
++            let record = format!("LL_LOCAL_NET_1 {} UNKNOWN\n", rev);
++            assert!(gate.accept(record.as_bytes()));
++            assert_eq!(budget.next(gate.accepted_record()), Some(RecordDiagnostic::Record(rev, State::Unknown)));
++            assert!(gate.permits(true, true, true));
++        }
++        assert!(gate.accept(b"LL_LOCAL_NET_1 64 ABSENT\n"));
++        assert_eq!(budget.next(gate.accepted_record()), Some(RecordDiagnostic::LimitReached));
++        assert!(gate.accept(b"LL_LOCAL_NET_1 65 ABSENT\n"));
++        assert_eq!(budget.next(gate.accepted_record()), None);
++        assert!(!gate.permits(true, true, true));
++        assert!(gate.accept(b"LL_LOCAL_NET_1 66 STOPPED\n"));
++        assert_eq!(budget.next(gate.accepted_record()), Some(RecordDiagnostic::Record(66, State::Stopped)));
++        assert_eq!(budget.next(gate.accepted_record()), None);
++        assert!(!gate.permits(true, true, true));
++    }
++
+     #[test]
+     fn unchanged_original_policy_and_terminal_stop() {
+         let gate = LocalObservationGate::disabled();
