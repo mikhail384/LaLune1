@@ -282,6 +282,69 @@ class LaLuneVpnService : VpnService() {
     // Observe the existing application's default network. Never select a
     // different network, launch a core, or request provider authorization.
     // The local TUN stays in place during an outage, respecting Kill Switch.
+    // Observe physical Wi-Fi/cellular/Ethernet independently of the app-visible
+    // VPN default. Diagnostic only: this must not drive reconciliation,
+    // start a core, bind traffic, or change Kill Switch.
+    private val physicalObservationLock = Any()
+    private var physicalCallback: ConnectivityManager.NetworkCallback? = null
+
+    private fun startPhysicalObservation(manager: ConnectivityManager) {
+        val observation = PhysicalNetworkObservation()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var last = PhysicalNetworkObservation.State.UNKNOWN
+
+            private fun observe(update: () -> PhysicalNetworkObservation.State) {
+                synchronized(physicalObservationLock) {
+                    if (physicalCallback !== this || !isRunning || stopping) return
+                    val next = update()
+                    if (next != last) {
+                        last = next
+                        notifyLog(this@LaLuneVpnService, "[VPN] physical transport: ${next.name}")
+                    }
+                }
+            }
+
+            override fun onAvailable(network: Network) = observe { observation.available(network) }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val eligible = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+                observe { observation.capabilities(network, eligible) }
+            }
+
+            override fun onLost(network: Network) = observe { observation.lost(network) }
+        }
+        synchronized(physicalObservationLock) { physicalCallback = callback }
+        try {
+            val request = android.net.NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            manager.registerNetworkCallback(request, callback)
+        } catch (_: Exception) {
+            synchronized(physicalObservationLock) {
+                if (physicalCallback === callback) physicalCallback = null
+            }
+            runCatching { manager.unregisterNetworkCallback(callback) }
+            notifyLog(this, "[VPN] Physical transport observation unavailable")
+        }
+    }
+
+    private fun stopPhysicalObservation() {
+        val callback = synchronized(physicalObservationLock) {
+            physicalCallback.also { physicalCallback = null }
+        }
+        if (callback != null) {
+            runCatching {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
+            }
+        }
+    }
+
     private fun startNetworkMonitoring() {
         stopNetworkMonitoring()
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
@@ -325,9 +388,11 @@ class LaLuneVpnService : VpnService() {
             stopNetworkMonitoring()
             notifyLog(this, "[VPN] Network monitoring unavailable")
         }
+        startPhysicalObservation(manager)
     }
 
     private fun stopNetworkMonitoring() {
+        stopPhysicalObservation()
         val callback = networkCallback
         networkCallback = null
         if (callback != null) {
@@ -1274,3 +1339,4 @@ class LaLuneVpnService : VpnService() {
         }
     }
 }
+
