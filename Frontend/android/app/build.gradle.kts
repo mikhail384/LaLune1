@@ -30,6 +30,11 @@ val releaseKeystorePath = releaseSigningProperties.getProperty(
     "../../Assets/apk-key/my-release-key.jks",
 )
 
+val laluneTargetAbi = providers.gradleProperty("laluneTargetAbi").orNull
+require(laluneTargetAbi == null || laluneTargetAbi in setOf("arm64-v8a", "armeabi-v7a")) {
+    "Unsupported LaLune single-ABI target"
+}
+
 android {
     namespace = "com.lalune.lalune"
     compileSdk = flutter.compileSdkVersion
@@ -52,6 +57,12 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        if (laluneTargetAbi != null) {
+            ndk {
+                abiFilters.clear()
+                abiFilters.add(laluneTargetAbi)
+            }
+        }
     }
 
     signingConfigs {
@@ -82,6 +93,12 @@ android {
             // а не грузится через System.loadLibrary.
             useLegacyPackaging = true
             excludes += setOf("**/libmrtt.so", "**/libmdtt.so", "**/libwdtt.so")
+            // Single-ABI staging APK must not package another ABI's native code,
+            // including JNI helpers merged from transitive Android dependencies.
+            if (laluneTargetAbi != null) {
+                val foreignAbis = setOf("armeabi", "armeabi-v7a", "arm64-v8a", "x86", "x86_64", "mips", "mips64", "riscv64") - laluneTargetAbi
+                excludes += foreignAbis.map { "**/$it/**" }
+            }
 
             // Явно просим не сжимать и не резать debug symbols у нашего ELF.
             // В большинстве AGP-версий этого достаточно вместе с
