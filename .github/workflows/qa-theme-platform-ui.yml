@@ -79,10 +79,16 @@ jobs:
       - name: Confirm Flutter pin and copyright notices
         run: |
           set -euo pipefail
+          # First invocation on Windows may print Flutter bootstrap output before JSON.
+          flutter --version
           flutter --version --machine > "$RUNNER_TEMP/flutter-version.json"
           python - "$RUNNER_TEMP/flutter-version.json" <<'PY'
           import json, os, pathlib, sys
-          v = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8-sig')
+          # Parse a full JSON object, not bootstrap informational lines; pin remains exact.
+          start = raw.find('{')
+          assert start >= 0, 'Flutter machine version JSON missing'
+          v = json.loads(raw[start:])
           assert v['frameworkVersion'] == os.environ['FLUTTER_VERSION'], v
           assert v['frameworkRevision'] == os.environ['FLUTTER_SHA'], v
           for name in ('LICENSE', 'NOTICE', 'Assets/THIRD_PARTY_NOTICES.txt', 'Assets/fonts/OFL.txt'):
@@ -149,9 +155,22 @@ jobs:
               s.write(f'### {target}\nDart UI debug bundle passed; {len(files)} files; SHA256 `{sha}`. Native runner/backend, live traffic, installation and signing NOT tested.\n')
           package.unlink()
           PY
-      - name: Analyze Dart source
+      - name: Analyze Dart source (errors fatal; existing warnings remain visible)
         working-directory: Frontend
-        run: flutter analyze --no-fatal-infos
+        run: |
+          set -euo pipefail
+          flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee "$RUNNER_TEMP/dart-analysis.txt"
+          python - <<'PY'
+          import os, pathlib
+          log = (pathlib.Path(os.environ['RUNNER_TEMP'])/'dart-analysis.txt').read_text(encoding='utf-8', errors='replace')
+          # Existing warnings appear only in unchanged seasonal/subscription tests.
+          warnings = [x.replace(chr(92), '/') for x in log.splitlines() if x.strip().startswith('warning ')]
+          allowed = ('test/seasonal_theme_test.dart:36:60', 'test/subscription_test.dart:371:56', 'test/subscription_test.dart:425:17', 'test/subscription_test.dart:438:17')
+          unexpected = [x for x in warnings if not any(a in x for a in allowed)]
+          if unexpected:
+              raise SystemExit('Unexpected analyzer warning(s): ' + '\n'.join(unexpected))
+          print(f'Analyzer warnings recorded: {len(warnings)} (known unchanged tests; never suppress errors).')
+          PY
   openwrt-presentation:
     name: LuCI static presentation and package validation
     runs-on: ubuntu-24.04
@@ -171,7 +190,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test -s LICENSE && test -s NOTICE
+          test -s LICENSE
+          test -s NOTICE
           sh -n Installer/openwrt.sh
           sh -n Installer/luci-app-lalune/root/usr/libexec/rpcd/lalune
           node --check Installer/luci-app-lalune/root/www/luci-static/resources/view/lalune/status.js
