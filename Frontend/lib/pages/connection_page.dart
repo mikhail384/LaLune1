@@ -525,17 +525,22 @@ class _ConnectionPageState extends ConsumerState<ConnectionPage> {
                                   // `message` ("Туннель спит", "Возвращаю
                                   // туннель"); show whatever the backend says
                                   // instead of a misleading "Подключено".
-                                  ? vpnConnectedLabel(vpn.message)
+                                  ? vpnConnectedLabel(
+                                      vpn.message,
+                                      isTots: activeConfig?.isTots == true,
+                                      workersKnown: vpn.workersKnown,
+                                      workers: vpn.workers,
+                                    )
                                   : (vpn.state == 'checking'
                                       ? 'Проверка...'
                                       : (vpn.state == 'connecting'
                                               ? 'Подключение'
                                               : (vpn.state == 'disconnecting'
                                                   ? 'Отключение...'
-                                                  : 'Отключено'))),
+                                                  : vpnInactiveLabel(vpn.state, vpn.message)))),
                               style: TextStyle(
                                 fontSize: 16,
-                                color: visuallyConnected
+                                color: visuallyConnected && activeConfig?.isTots != true
                                     ? const Color(0xFF7CFF9A)
                                     : Colors.white.withOpacity(0.6),
                                 fontWeight: FontWeight.w600,
@@ -620,25 +625,34 @@ class _ConnectionPageState extends ConsumerState<ConnectionPage> {
                                   Icon(Icons.hub_outlined, size: 13, color: Colors.white.withOpacity(0.55)),
                                   const SizedBox(width: 6),
                                   Text(
-                                    'ToTS Workers: ${vpn.workers}/${vpn.workersTarget}',
+                                    'ToTS Workers: ${vpn.totsWorkersLabel}',
                                     style: TextStyle(fontSize: 11, color: Colors.white.withOpacity(0.62)),
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 5),
-                              Wrap(
-                                spacing: 10,
-                                runSpacing: 3,
-                                children: [
-                                  _ProviderWorkers(label: 'VK', count: vpn.workersVk),
-                                  _ProviderWorkers(label: 'VK Workspace', count: vpn.workersVkWorkspace),
-                                  _ProviderWorkers(label: 'MAX', count: vpn.workersMax),
-                                  _ProviderWorkers(label: 'Jazz', count: vpn.workersJazz),
-                                  _ProviderWorkers(label: 'Ya Docs', count: vpn.workersYaDocs),
-                                  _ProviderWorkers(label: 'Mail', count: vpn.workersMailDocs),
-                                  _ProviderWorkers(label: 'Cups', count: vpn.workersCups),
-                                ],
-                              ),
+                              if (vpn.workersKnown && vpn.workers > 0) ...[
+                                const SizedBox(height: 5),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 3,
+                                  children: [
+                                    if (vpn.workersVk > 0)
+                                      _ProviderWorkers(label: 'VK', count: vpn.workersVk),
+                                    if (vpn.workersVkWorkspace > 0)
+                                      _ProviderWorkers(label: 'VK Workspace', count: vpn.workersVkWorkspace),
+                                    if (vpn.workersMax > 0)
+                                      _ProviderWorkers(label: 'MAX', count: vpn.workersMax),
+                                    if (vpn.workersJazz > 0)
+                                      _ProviderWorkers(label: 'Jazz', count: vpn.workersJazz),
+                                    if (vpn.workersYaDocs > 0)
+                                      _ProviderWorkers(label: 'Ya Docs', count: vpn.workersYaDocs),
+                                    if (vpn.workersMailDocs > 0)
+                                      _ProviderWorkers(label: 'Mail', count: vpn.workersMailDocs),
+                                    if (vpn.workersCups > 0)
+                                      _ProviderWorkers(label: 'Cups', count: vpn.workersCups),
+                                  ],
+                                ),
+                              ],
                             ],
                           ],
                         ),

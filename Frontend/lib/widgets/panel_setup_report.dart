@@ -10,6 +10,7 @@ class PanelSetupIntro extends StatelessWidget {
   Widget build(BuildContext context) => const Padding(
     padding: EdgeInsets.only(bottom: 12),
     child: Text(
+      'Панель ещё в разработке.\n\n'
       '1. Выберите адрес панели и подтвердите доступ к своему VPS.\n'
       '2. После запуска мастер покажет, какие компоненты готовы, а какие нужно настроить в панели. '
       'Данные провайдеров здесь не запрашиваются. Для Soar потребуется собственная конфигурация.',

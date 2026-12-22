@@ -223,6 +223,7 @@ class Backend(private val context: Context) {
 
     fun stop() {
         running = false
+        eventSubscribers.forEach { it.close() }
         stopSocks5()
         luaRuntime?.destroy()
         luaRuntime = null
@@ -439,6 +440,7 @@ class Backend(private val context: Context) {
             put("rxRate", lastRxRate)
             put("txRate", lastTxRate)
             put("activeSessions", if (vpnConnected) LaLuneVpnService.snapshotActiveSessions else 0)
+            put("workersKnown", workers.reported)
             put("workers", workers.active)
             put("workersTarget", workers.target)
             put("workersVkWorkspace", workers.workspace)
@@ -977,42 +979,80 @@ class Backend(private val context: Context) {
         }
     }
 
-    private inner class EventStream(val writer: OutputStreamWriter) {
+    /** One UI subscriber and the one local client socket owned by this handler. */
+    private inner class EventStream(private val socket: Socket, private val writer: OutputStreamWriter) {
+        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val done = java.util.concurrent.CountDownLatch(1)
+        // Publish only after the header is fully flushed. Pending sockets remain visible
+        // to stop(), but broadcasters must not take their potentially blocked writer lock.
+        @Volatile private var headersSent = false
+
+        // Calls below serialize header, event and heartbeat writes. close() must
+        // NOT take this monitor: backend stop must be able to interrupt a blocked write.
+        private fun writeFrame(frame: String): Boolean {
+            if (closed.get()) return false
+            return try {
+                writer.write(frame)
+                writer.flush()
+                true
+            } catch (_: Exception) {
+                close()
+                false
+            }
+        }
+
+        @Synchronized fun open(headers: String): Boolean {
+            headersSent = writeFrame(headers)
+            return headersSent
+        }
+
         fun send(data: String) {
-            try { writer.write("data: $data\n\n"); writer.flush() } catch (_: Exception) {}
+            if (!headersSent || closed.get()) return
+            // open() has no more I/O after publishing headersSent. Writes on an
+            // established subscription are still serialized; writeFrame rechecks close.
+            synchronized(this) { writeFrame("data: $data\n\n") }
+        }
+
+        @Synchronized fun heartbeat(logsOnly: Boolean): Boolean {
+            // A comment is ignored by an SSE reader. The logs endpoint never used
+            // application ping events; preserve this distinction on the wire.
+            return headersSent && writeFrame(if (logsOnly) ": keep-alive\n\n" else "data: {\"type\":\"ping\"}\n\n")
+        }
+
+        fun nextTick(): Boolean = !done.await(15, java.util.concurrent.TimeUnit.SECONDS)
+
+        fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            eventSubscribers.remove(this)
+            done.countDown()
+            try { socket.close() } catch (_: Exception) {}
         }
     }
 
-    private fun handleSse(socket: Socket, output: OutputStreamWriter) {
-        try {
-            output.write("HTTP/1.1 200 OK\r\n")
-            output.write("Content-Type: text/event-stream\r\n")
-            output.write("Cache-Control: no-cache\r\nConnection: keep-alive\r\n")
-            output.write("Access-Control-Allow-Origin: *\r\n\r\n")
-            output.flush()
-            val stream = EventStream(output)
-            eventSubscribers.add(stream)
-            while (running && !socket.isClosed) {
-                try { Thread.sleep(15_000); stream.send("""{"type":"ping"}""") }
-                catch (_: Exception) { break }
-            }
-            eventSubscribers.remove(stream)
-        } catch (e: Exception) { Log.e(TAG, "SSE: ${e.message}") }
-    }
+    private fun handleSse(socket: Socket, output: OutputStreamWriter) =
+        serveUiEvents(socket, output, logsOnly = false)
 
-    private fun handleLogsSse(socket: Socket, output: OutputStreamWriter) {
+    private fun handleLogsSse(socket: Socket, output: OutputStreamWriter) =
+        serveUiEvents(socket, output, logsOnly = true)
+
+    private fun serveUiEvents(socket: Socket, output: OutputStreamWriter, logsOnly: Boolean) {
+        val stream = EventStream(socket, output)
+        eventSubscribers.add(stream)
         try {
-            output.write("HTTP/1.1 200 OK\r\n")
-            output.write("Content-Type: text/event-stream\r\n")
-            output.write("Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")
-            output.flush()
-            val stream = EventStream(output)
-            eventSubscribers.add(stream)
-            while (running && !socket.isClosed) {
-                try { Thread.sleep(15_000) } catch (_: Exception) { break }
+            // Register before writing (so stop can close this exact socket), but
+            // never send application data until the complete header is flushed.
+            val cors = if (logsOnly) "" else "Access-Control-Allow-Origin: *\r\n"
+            val headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" +
+                "Cache-Control: no-cache\r\nConnection: keep-alive\r\n" + cors + "\r\n"
+            if (!running || !stream.open(headers)) return
+            while (running && !socket.isClosed && stream.nextTick()) {
+                if (!running || !stream.heartbeat(logsOnly)) break
             }
-            eventSubscribers.remove(stream)
-        } catch (_: Exception) {}
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            stream.close()
+        }
     }
 
     private fun emit(type: String, payload: JSONObject) {

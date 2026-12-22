@@ -10,6 +10,7 @@ class VpnStatus {
   final int txBytes;
   final int rxRate;
   final int txRate;
+  final bool workersKnown;
   final int workers;
   final int workersTarget;
   final int workersVk;
@@ -31,6 +32,7 @@ class VpnStatus {
     this.txBytes = 0,
     this.rxRate = 0,
     this.txRate = 0,
+    this.workersKnown = false,
     this.workers = 0,
     this.workersTarget = 0,
     this.workersVk = 0,
@@ -53,6 +55,7 @@ class VpnStatus {
         txBytes: ((j['txBytes'] ?? 0) as num).toInt(),
         rxRate: ((j['rxRate'] ?? 0) as num).toInt(),
         txRate: ((j['txRate'] ?? 0) as num).toInt(),
+        workersKnown: j['workers'] is num && j['workersKnown'] != false,
         workers: ((j['workers'] ?? 0) as num).toInt(),
         workersTarget: ((j['workersTarget'] ?? 0) as num).toInt(),
         workersVk: ((j['workersVk'] ?? 0) as num).toInt(),
@@ -75,6 +78,7 @@ class VpnStatus {
     int? txBytes,
     int? rxRate,
     int? txRate,
+    bool? workersKnown,
     int? workers,
     int? workersTarget,
     int? workersVk,
@@ -96,6 +100,7 @@ class VpnStatus {
         txBytes: txBytes ?? this.txBytes,
         rxRate: rxRate ?? this.rxRate,
         txRate: txRate ?? this.txRate,
+        workersKnown: workersKnown ?? this.workersKnown,
         workers: workers ?? this.workers,
         workersTarget: workersTarget ?? this.workersTarget,
         workersVk: workersVk ?? this.workersVk,
@@ -107,6 +112,11 @@ class VpnStatus {
         workersCups: workersCups ?? this.workersCups,
         activeSessions: activeSessions ?? this.activeSessions,
       );
+
+  String get totsWorkersLabel {
+    if (!workersKnown) return 'нет данных';
+    return workersTarget > 0 ? '$workers/$workersTarget' : '$workers';
+  }
 
   static const empty = VpnStatus();
 }

@@ -523,6 +523,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              const Text('Панель ещё в разработке.'),
+              const SizedBox(height: 8),
               FilledButton.icon(
                 onPressed: job.running ? null : () => chooseServerForInstall(context, SshServerProtocol.panel, ref: ref),
                 icon: const Icon(Icons.dashboard_outlined),

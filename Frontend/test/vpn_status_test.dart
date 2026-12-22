@@ -2,6 +2,22 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lalune/models/vpn_status.dart';
 
 void main() {
+  test('distinguishes no sample from an explicitly empty worker pool', () {
+    for (final json in <Map<String, dynamic>>[
+      {},
+      {'workers': 0, 'workersTarget': 0, 'workersKnown': false},
+    ]) {
+      final status = VpnStatus.fromJson(json);
+      expect(status.workersKnown, isFalse);
+      expect(status.totsWorkersLabel, 'нет данных');
+    }
+    final empty = VpnStatus.fromJson({'workers': 0, 'workersTarget': 10, 'workersKnown': true});
+    expect(empty.copyWith(state: 'connected').totsWorkersLabel, '0/10');
+    expect(VpnStatus.fromJson({'workers': 0, 'workersKnown': true}).totsWorkersLabel, '0');
+    expect(VpnStatus.fromJson({'workers': 3}).totsWorkersLabel, '3');
+    expect(VpnStatus.fromJson({'workers': 3, 'workersTarget': 5}).totsWorkersLabel, '3/5');
+  });
+
   test('reads ToTS worker and traffic counters from backend status', () {
     final status = VpnStatus.fromJson({
       'state': 'connected',

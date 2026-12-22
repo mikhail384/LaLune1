@@ -51,6 +51,47 @@ public final class NetworkRecoveryStateTest {
         s.reset();
         check(!s.lost("new", 0), "late callback after reset");
         is(s, 0, NetworkRecoveryState.Phase.UNKNOWN, "stop clears state");
+        virtualDefaultAfterConfirmedOutage();
+        virtualDefaultDuringVerification();
         System.out.println("PASS: " + checks + " network recovery checks");
+    }
+
+    private static void virtualDefaultAfterConfirmedOutage() {
+        NetworkRecoveryState s = new NetworkRecoveryState();
+        s.available("cell", 7);
+        s.capabilities("cell", true, true, 7);
+        s.lost("cell", 7);
+        s.available("vpn", 7);
+        s.capabilities("vpn", false, true, 8);
+        is(s, 9, NetworkRecoveryState.Phase.WAITING, "VPN obscures physical link; retain prior outage");
+        check(!s.lost("vpn", 9), "VPN disappearing is not a new physical outage");
+        is(s, 10, NetworkRecoveryState.Phase.WAITING, "hidden interval cannot prove recovery");
+        s.available("wifi", 10);
+        s.capabilities("wifi", true, true, 12);
+        is(s, 12, NetworkRecoveryState.Phase.RECOVERING, "exclude RX that preceded confirmation");
+        check(!s.capabilities("wifi", true, true, 12), "duplicate callback remains idempotent");
+        is(s, 11, NetworkRecoveryState.Phase.RECOVERING, "older counter cannot prove recovery");
+        is(s, 13, NetworkRecoveryState.Phase.READY, "new RX after physical return");
+        s.available("vpn2", 13); s.capabilities("vpn2", false, true, 13);
+        is(s, 13, NetworkRecoveryState.Phase.UNKNOWN, "once verified, virtual default alone isn't an outage");
+    }
+
+    private static void virtualDefaultDuringVerification() {
+        NetworkRecoveryState s = new NetworkRecoveryState();
+        s.noInitialNetwork(0);
+        s.available("wifi", 0); s.capabilities("wifi", true, true, 0);
+        is(s, 0, NetworkRecoveryState.Phase.RECOVERING, "first physical link still unverified");
+        s.available("v1", 0); s.capabilities("v1", false, false, 0);
+        s.available("v2", 0); s.capabilities("v2", false, true, 1);
+        is(s, 2, NetworkRecoveryState.Phase.WAITING, "multiple virtual defaults don't erase evidence");
+        check(!s.lost("v1", 2), "ignore staggered stale loss");
+        s.available("cell", 3); s.capabilities("cell", true, false, 3);
+        is(s, 3, NetworkRecoveryState.Phase.WAITING, "unusable is not ready");
+        s.capabilities("cell", true, true, 4);
+        is(s, 4, NetworkRecoveryState.Phase.RECOVERING, "usable again still needs post-event RX");
+        s.reset();
+        is(s, 100, NetworkRecoveryState.Phase.UNKNOWN, "stop clears evidence and cannot resurrect");
+        s.available("new", 0); s.capabilities("new", true, true, 0);
+        is(s, 0, NetworkRecoveryState.Phase.READY, "explicit fresh session keeps release startup semantics");
     }
 }

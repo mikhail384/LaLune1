@@ -159,6 +159,9 @@ class VpnNotifier extends StateNotifier<VpnStatus> {
         if (connected) {
           _connectingSince = null;
           _syncMaxBridge(true);
+        } else if (reportedState == 'error') {
+          _connectingSince = null;
+          _syncMaxBridge(false);
         } else if (_isConnectTransition(reportedState)) {
           // Ядро уже поднимается и ждёт max-turn.json, поэтому скрытый WebView
           // открывается сразу, а не после первого «connected».
@@ -202,7 +205,11 @@ class VpnNotifier extends StateNotifier<VpnStatus> {
         _syncMaxBridge(true);
       }
 
-      if (next.connected) {
+      if (next.state == 'error' && !next.connected) {
+        _connectingSince = null;
+        _disconnectingSince = null;
+        state = next;
+      } else if (next.connected) {
         _connectingSince = null;
         _disconnectingSince = null;
         state = next;

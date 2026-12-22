@@ -87,6 +87,7 @@ void main() {
       await tester.tap(find.text('Установить LaLune Panel'));
       await tester.pumpAndSettle();
       expect(find.text('Установка LaLune Panel'), findsOneWidget);
+      expect(find.textContaining('Панель ещё в разработке.'), findsOneWidget);
       expect(
         find.textContaining('Данные провайдеров здесь не запрашиваются'),
         findsOneWidget,

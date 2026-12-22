@@ -122,7 +122,7 @@ class LaLuneVpnService : VpnService() {
         val tunRxBytes = java.util.concurrent.atomic.AtomicLong(0)
 
         data class TotsWorkers(val active: Int = 0, val target: Int = 0,
-            val workspace: Int = 0, val max: Int = 0)
+            val workspace: Int = 0, val max: Int = 0, val reported: Boolean = false)
         @Volatile var snapshotTotsWorkers = TotsWorkers()
             private set
         private val totsWorkersPattern = Regex("""\b(workers(?:_target|_max|_vk_workspace)?)=(\d+)\b""")
@@ -146,7 +146,8 @@ class LaLuneVpnService : VpnService() {
             context.getSharedPreferences("vpn_policy", Context.MODE_PRIVATE).edit()
                 .putBoolean("kill", enabled).apply()
             activeService?.let {
-                if (!enabled && it.guard != null) {
+                if (!enabled) it.guardLease.cancelPending()
+                if (!enabled && it.guardLease.isHeld) {
                     if (it.isRunning) it.clearGuard() else it.stopFlow()
                 }
                 else it.tunnelUpdates.trySend(Unit)
@@ -243,16 +244,37 @@ class LaLuneVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            "START" -> if (!isRunning && !stopping) {
+            "START" -> if (!isRunning && !stopping && !revocationRequested) {
+                endingAfterGuardFailure = false
+                val startTicket = packetAdmission.begin()
                 notifyLog(this, "[VPN] START received; configId=$snapshotConfigId")
                 isRunning = true
                 snapshotTunnelSleeping = false
                 publishState("connecting", false, "Подключение")
-                holdTraffic()
-                startFlow()
+                val guardReady = holdTraffic()
+                if (revocationRequested || stopping) return START_NOT_STICKY
+                if (snapshotProtocol.equals(CoreManager.PROTO_TOTS, ignoreCase = true) && killSwitch(this) &&
+                    (!guardReady || !guardLease.isHeld)) {
+                    // This packet core is launched only in startFlow, unlike some other protocols.
+                    // Do not continue unprotected or claim that a failed guard blocks OS traffic.
+                    isRunning = false
+                    packetAdmission.revoke()
+                    publishState("error", false, "Kill Switch: защита недоступна, ToTS не запущен")
+                    // START_NOT_STICKY controls future scheduling, not the current foreground service.
+                    // A newer startId may already be queued; do not terminate its foreground session.
+                    if (stopSelfResult(startId)) {
+                        endingAfterGuardFailure = true
+                        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    }
+                    return START_NOT_STICKY
+                }
+                startFlow(startTicket)
                 startNetworkMonitoring()
             }
-            "STOP", ACTION_STOP -> stopFlow()
+            "STOP", ACTION_STOP -> {
+                endingAfterGuardFailure = false
+                stopFlow()
+            }
         }
         return START_STICKY
     }
@@ -316,32 +338,40 @@ class LaLuneVpnService : VpnService() {
         networkRecovery.reset()
     }
 
-    @Volatile private var guard: ParcelFileDescriptor? = null
+    private var endingAfterGuardFailure = false
+    private val packetAdmission = LocalEndpointSlot.ColdPublication()
+    @Volatile private var revocationRequested = false
+    private val guardLease = LocalGuardLease<ParcelFileDescriptor>()
 
     // Replace the VPN before closing the failed transport. No packet reader
     // is attached to this interface. The core itself must be able to retry.
     private fun holdTraffic(): Boolean {
-        if (!killSwitch(this) || stopping) return false
-        if (guard != null) return true
-        guard = runCatching {
-            Builder().setSession("LaLune · Kill Switch")
-                .addAddress("192.0.2.1", 32).addRoute("0.0.0.0", 0)
-                .addAddress("fd00:1::1", 128).addRoute("::", 0)
-                .addDisallowedApplication(packageName).establish()
-        }.getOrNull()
-        if (guard == null) notifyLog(this, "[VPN] Не удалось включить блокировку трафика")
-        return guard != null
+        if (!killSwitch(this) || stopping || revocationRequested) return false
+        val acquired = guardLease.ensure(
+            { !stopping && !revocationRequested && killSwitch(this) },
+            {
+                runCatching {
+                    Builder().setSession("LaLune · Kill Switch")
+                        .addAddress("192.0.2.1", 32).addRoute("0.0.0.0", 0)
+                        .addAddress("fd00:1::1", 128).addRoute("::", 0)
+                        .addDisallowedApplication(packageName).establish()
+                }.getOrNull()
+            },
+        )
+        if (!acquired && !stopping && !revocationRequested && killSwitch(this))
+            notifyLog(this, "[VPN] Не удалось включить блокировку трафика")
+        return acquired
     }
 
     private fun clearGuard() {
-        runCatching { guard?.close() }
-        guard = null
+        guardLease.clear()
     }
 
     private fun onTunnelFailure() {
         if (!isRunning || stopping) return
         if (!holdTraffic()) return stopFlow()
         isRunning = false
+        packetAdmission.revoke()
         stopNetworkMonitoring()
         flowJob?.cancel()
         notificationTickerJob?.cancel()
@@ -353,7 +383,7 @@ class LaLuneVpnService : VpnService() {
         }
     }
 
-    private fun startFlow() {
+    private fun startFlow(startTicket: LocalEndpointSlot.ColdPublication.Ticket) {
         Log.d(TAG, "startFlow")
         // Empty during counter reset, so a concurrent reader cannot associate
         // a previous session ID with the next session's counters.
@@ -377,7 +407,7 @@ class LaLuneVpnService : VpnService() {
             }
             if (packetRuntime != null) {
                 val started = tunnelMutex.withLock {
-                    if (!isRunning) return@withLock false
+                    if (!isRunning || stopping || revocationRequested) return@withLock false
                     val runtime = packetRuntime!!
                     val soarConfig = runtime.optJSONObject("soarConfig")
                     if (soarConfig != null) {
@@ -385,12 +415,12 @@ class LaLuneVpnService : VpnService() {
                             .getOrDefault(0).also { soarProxy = it; coreReady = it != 0L }
                         coreReady
                     } else {
-                        startPacketCoreLocked(runtime).also { coreReady = it }
+                        startPacketCoreLocked(runtime, startTicket).also { coreReady = it }
                     }
                 }
                 if (started) {
                     tunnelUpdates.trySend(Unit)
-                } else if (isRunning) {
+                } else if (isRunning && !stopping && !revocationRequested) {
                     publishState("error", false, "Не удалось запустить $snapshotProtocol")
                     withContext(Dispatchers.Main) { onTunnelFailure() }
                 }
@@ -823,11 +853,17 @@ class LaLuneVpnService : VpnService() {
     /** Keep a packet-oriented endpoint alive across VpnService TUN generations.
      * The ToTS runner uses read/write and epoll on the supplied descriptor;
      * passing the real TUN would let its process keep the interface open. */
-    private suspend fun startPacketCoreLocked(runtime: JSONObject): Boolean {
+    private suspend fun startPacketCoreLocked(
+        runtime: JSONObject,
+        startTicket: LocalEndpointSlot.ColdPublication.Ticket,
+    ): Boolean {
+        // Cold start only. This is not permission to replace a working core or TUN.
+        if (packetTransport != null || !packetAdmission.isCurrent(startTicket)) return false
         val joreyLink = runtime.optString("joreyLink").takeIf { it.isNotEmpty() }
         val protocol = if (joreyLink != null) CoreManager.PROTO_JOREY else CoreManager.PROTO_TOTS
         val localFd = FileDescriptor()
         val coreFd = FileDescriptor()
+        var unpublished: ParcelFileDescriptor? = null
         var ok = false
         try {
             // Linux ABI on Android ARM and x86. SOCK_CLOEXEC became public at API 29.
@@ -837,7 +873,7 @@ class LaLuneVpnService : VpnService() {
                 Os.fcntlInt(localFd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK)
             }
             val transport = ParcelFileDescriptor.dup(localFd)
-            packetTransport = transport
+            unpublished = transport
             val fdSocketName = "lalune-${UUID.randomUUID().toString().replace("-", "")}"
             val coreTunReady = CompletableDeferred<Boolean>()
             // Android 7 local sockets have close() but do not implement Closeable.
@@ -857,12 +893,12 @@ class LaLuneVpnService : VpnService() {
                                 .mapNotNull { match -> match.groupValues[2].toIntOrNull()?.let { match.groupValues[1] to it } }
                                 .toMap()
                             fields["workers"]?.let { active ->
-                                val previous = snapshotTotsWorkers
                                 snapshotTotsWorkers = TotsWorkers(
                                     active,
-                                    fields["workers_target"] ?: active,
-                                    fields["workers_vk_workspace"] ?: previous.workspace,
-                                    fields["workers_max"] ?: previous.max,
+                                    fields["workers_target"] ?: 0,
+                                    fields["workers_vk_workspace"] ?: 0,
+                                    fields["workers_max"] ?: 0,
+                                    reported = true,
                                 )
                                 snapshotActiveSessions = active
                             }
@@ -903,6 +939,10 @@ class LaLuneVpnService : VpnService() {
             if (withTimeoutOrNull(15_000) { coreTunReady.await() } != true) {
                 throw IOException("$protocol did not confirm packet transport readiness")
             }
+            // The core's ready ACK is local readiness, not proof of working remote workers.
+            // Publish only to the same user-started generation; rejected candidates remain ours to close.
+            if (!publishReadyLocalPacket(startTicket, transport)) return false
+            unpublished = null
             packetReader = scope.launch { readFromPacketCore(transport) }
             ok = true
             return true
@@ -913,6 +953,7 @@ class LaLuneVpnService : VpnService() {
             notifyLog(this, "[VPN] $protocol packet transport startup failed: ${e.message.orEmpty()}")
             return false
         } finally {
+            runCatching { unpublished?.close() }
             if (localFd.valid()) runCatching { Os.close(localFd) }
             if (coreFd.valid()) runCatching { Os.close(coreFd) }
             if (!ok) {
@@ -921,6 +962,11 @@ class LaLuneVpnService : VpnService() {
             }
         }
     }
+
+    private fun publishReadyLocalPacket(
+        ticket: LocalEndpointSlot.ColdPublication.Ticket,
+        candidate: ParcelFileDescriptor,
+    ): Boolean = packetAdmission.publish(ticket) { packetTransport = candidate }
 
     private fun tunnelActive(generation: Long): Boolean =
         isRunning && tunEstablished && generation == tunnelGeneration
@@ -1073,6 +1119,9 @@ class LaLuneVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        revocationRequested = true
+        packetAdmission.revoke()
+        guardLease.cancelPending()
         // An actual revoke (including replacement by another VPN) must never
         // get interpreted as a screen sleep and later re-establish the TUN.
         scope.launch(Dispatchers.Main) { stopFlow() }
@@ -1081,6 +1130,7 @@ class LaLuneVpnService : VpnService() {
     private fun stopFlow() {
         if (stopping) return
         stopping = true
+        packetAdmission.revoke()
         clearGuard()
         isRunning = false
         stopNetworkMonitoring()
@@ -1115,6 +1165,8 @@ class LaLuneVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        revocationRequested = true
+        packetAdmission.revoke()
         isRunning = false
         stopNetworkMonitoring()
         clearGuard()
@@ -1122,7 +1174,7 @@ class LaLuneVpnService : VpnService() {
         tunnelUpdates.close()
         scope.cancel()
         runBlocking { tunnelMutex.withLock { releaseSessionLocked() } }
-        publishState("disconnected", false, "")
+        if (!endingAfterGuardFailure) publishState("disconnected", false, "")
         activeService = null
         snapshotSessionId = ""
         snapshotConfigId = 0
@@ -1130,7 +1182,11 @@ class LaLuneVpnService : VpnService() {
     }
 
     private fun totsNotificationText(workers: TotsWorkers, rx: Long, tx: Long): String {
-        val count = if (workers.target > 0) "${workers.active}/${workers.target}" else workers.active.toString()
+        val count = when {
+            !workers.reported -> "нет данных"
+            workers.target > 0 -> "${workers.active}/${workers.target}"
+            else -> workers.active.toString()
+        }
         val mib = 1024.0 * 1024
         val traffic = String.format(java.util.Locale.ROOT, "↓ %.2f · ↑ %.2f МБ", rx / mib, tx / mib)
         return "Воркеры: $count · $traffic"

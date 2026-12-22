@@ -14,12 +14,16 @@ public final class NetworkRecoveryState {
     private Object network;
     private Phase phase = Phase.UNKNOWN;
     private boolean observed;
+    // Keep an already-observed outage unverified while the OS only exposes
+    // a virtual default. A default callback is not evidence that data resumed.
+    private boolean awaitingFreshRx;
     private long rxBaseline;
 
     public synchronized void reset() {
         network = null;
         phase = Phase.UNKNOWN;
         observed = false;
+        awaitingFreshRx = false;
         rxBaseline = 0;
     }
 
@@ -27,6 +31,7 @@ public final class NetworkRecoveryState {
     public synchronized boolean noInitialNetwork(long received) {
         if (observed || network != null) return false;
         observed = true;
+        awaitingFreshRx = true;
         rxBaseline = received;
         phase = Phase.WAITING;
         return true;
@@ -38,7 +43,7 @@ public final class NetworkRecoveryState {
         network = id;
         // A new default may be a VPN, so wait for its capabilities before
         // making a decision. A handoff is not evidence of healthy data flow.
-        phase = observed ? Phase.WAITING : Phase.UNKNOWN;
+        phase = observed || awaitingFreshRx ? Phase.WAITING : Phase.UNKNOWN;
         rxBaseline = received;
         return true;
     }
@@ -50,14 +55,16 @@ public final class NetworkRecoveryState {
         if (!physical) {
             // The app sees a VPN default, not the physical network. Don't
             // claim an outage or attempt to override the platform selection.
-            phase = Phase.UNKNOWN;
+            phase = awaitingFreshRx ? Phase.WAITING : Phase.UNKNOWN;
             observed = false;
         } else if (!usable) {
             observed = true;
+            awaitingFreshRx = true;
             phase = Phase.WAITING;
             rxBaseline = received;
         } else {
-            if (before == Phase.WAITING) {
+            if (before == Phase.WAITING || (before == Phase.UNKNOWN && awaitingFreshRx)) {
+                awaitingFreshRx = true;
                 rxBaseline = received;
                 phase = Phase.RECOVERING;
             } else if (before == Phase.UNKNOWN) {
@@ -75,13 +82,17 @@ public final class NetworkRecoveryState {
             // A VPN default was not a reliable physical-network observation.
             return false;
         }
+        awaitingFreshRx = true;
         phase = Phase.WAITING;
         rxBaseline = received;
         return true;
     }
 
     public synchronized Phase phase(long received) {
-        if (phase == Phase.RECOVERING && received > rxBaseline) phase = Phase.READY;
+        if (phase == Phase.RECOVERING && received > rxBaseline) {
+            awaitingFreshRx = false;
+            phase = Phase.READY;
+        }
         return phase;
     }
 }
