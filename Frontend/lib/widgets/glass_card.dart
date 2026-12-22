@@ -38,17 +38,11 @@ class GlassCard extends StatelessWidget {
     final bottomAlpha = ((lightweight ? 0.65 : 0.28) + opacity * 0.35)
         .clamp(0.0, lightweight ? 0.86 : 0.58);
 
-    final decoration = BoxDecoration(
-      gradient: LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [
-          palette.surface.withOpacity(topAlpha),
-          palette.background.withOpacity(bottomAlpha),
-        ],
-      ),
-      borderRadius: borderRadius,
-      border: Border.all(color: Colors.white.withOpacity(0.15), width: 1),
+    final decoration = glassSurfaceDecoration(
+      palette: palette,
+      radius: borderRadius,
+      top: palette.surface.withOpacity(topAlpha),
+      bottom: palette.background.withOpacity(bottomAlpha),
     );
 
     Widget content = Padding(padding: padding, child: child);

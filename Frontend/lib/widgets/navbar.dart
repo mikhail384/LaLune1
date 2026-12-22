@@ -28,17 +28,11 @@ class NavBar extends StatelessWidget {
     final borderRadius = BorderRadius.circular(20);
     final android = usesAndroidFrost(context);
     final bar = DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            palette.surface.withOpacity(android ? 0.74 : 0.52),
-            palette.background.withOpacity(android ? 0.66 : 0.42),
-          ],
-        ),
-        borderRadius: borderRadius,
-        border: Border.all(color: Colors.white.withOpacity(0.15), width: 1),
+      decoration: glassSurfaceDecoration(
+        palette: palette,
+        radius: borderRadius,
+        top: palette.surface.withOpacity(android ? 0.74 : 0.52),
+        bottom: palette.background.withOpacity(android ? 0.66 : 0.42),
       ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),

@@ -60,6 +60,44 @@ class SeasonPalette {
       of(SeasonalTheme.maybeOf(context)?.season ?? LaLuneSeason.classic);
 }
 
+/// Shared four-stop glass tint adapted from the upstream 1.1.6 UI.
+/// The caller owns opacity and backdrop policy; no filters are allocated here.
+BoxDecoration glassSurfaceDecoration({
+  required SeasonPalette palette,
+  required BorderRadius radius,
+  required Color top,
+  required Color bottom,
+  double borderOpacity = 0.18,
+  List<BoxShadow>? boxShadow,
+}) {
+  // Retain the caller's exact alpha at each edge, including the opaque
+  // fallback on lightweight devices. Only the colour of the edges changes.
+  Color edge(Color base, double amount) => Color.alphaBlend(
+    palette.highlight.withOpacity(amount),
+    base.withOpacity(1),
+  ).withOpacity(base.opacity);
+
+  return BoxDecoration(
+    borderRadius: radius,
+    gradient: LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      stops: const [0, 0.45, 0.76, 1],
+      colors: [
+        edge(top, 0.10),
+        Color.lerp(top, bottom, 0.45)!,
+        Color.lerp(top, bottom, 0.76)!,
+        edge(bottom, 0.08),
+      ],
+    ),
+    border: Border.all(
+      color: Colors.white.withOpacity(borderOpacity),
+      width: 1,
+    ),
+    boxShadow: boxShadow,
+  );
+}
+
 ThemeData buildAppTheme({LaLuneSeason season = LaLuneSeason.classic}) {
   final palette = SeasonPalette.of(season);
   final base = ThemeData.dark(useMaterial3: true);

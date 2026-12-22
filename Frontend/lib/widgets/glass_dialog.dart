@@ -40,14 +40,11 @@ BoxDecoration _dialogGlassDecoration(
           ? requested.withOpacity(0.46)
           : palette.background.withOpacity(0.48);
 
-  return BoxDecoration(
-    gradient: LinearGradient(
-      begin: Alignment.topLeft,
-      end: Alignment.bottomRight,
-      colors: [baseTop, baseBottom],
-    ),
-    borderRadius: borderRadius,
-    border: Border.all(color: Colors.white.withOpacity(0.18), width: 1),
+  return glassSurfaceDecoration(
+    palette: palette,
+    radius: borderRadius,
+    top: baseTop,
+    bottom: baseBottom,
     boxShadow:
         blurBackdrop && !android
             ? [
@@ -139,7 +136,7 @@ class GlassAlertDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(18);
+    final radius = BorderRadius.circular(24);
     final theme = Theme.of(context);
 
     Widget? titleWidget;
@@ -235,7 +232,7 @@ class GlassDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(18);
+    final radius = BorderRadius.circular(24);
     return Dialog(
       backgroundColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
