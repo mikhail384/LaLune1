@@ -1,4 +1,4 @@
-name: LaLune presentation-only QA
+name: LaLune presentation-only QA — Windows and Apple retest
 'on':
   push:
     branches: [qa/theme-platform-ui-1133-20261222]
@@ -12,7 +12,7 @@ defaults:
   run:
     shell: bash
 env:
-  SOURCE_SHA: 'feaa5dd9baa7f9176ece7c9a0fc244aab3e67ade'
+  SOURCE_SHA: '7c039c41c9b838695cdf0d51a084f8c2740296f1'
   CI: 'true'
   FLUTTER_SUPPRESS_ANALYTICS: 'true'
   DART_SUPPRESS_ANALYTICS: 'true'
@@ -28,10 +28,6 @@ jobs:
         include:
           - runner: windows-2025
             target: windows-x64
-          - runner: ubuntu-22.04
-            target: linux-x64
-          - runner: ubuntu-22.04-arm
-            target: linux-arm64
           - runner: macos-15
             target: darwin
           - runner: macos-15
@@ -170,43 +166,4 @@ jobs:
           if unexpected:
               raise SystemExit('Unexpected analyzer warning(s): ' + '\n'.join(unexpected))
           print(f'Analyzer warnings recorded: {len(warnings)} (known unchanged tests; never suppress errors).')
-          PY
-  openwrt-presentation:
-    name: LuCI static presentation and package validation
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Validate immutable source input
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/qa/theme-platform-ui-1133-20261222
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ env.SOURCE_SHA }}
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Syntax only and existing package metadata
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test -s LICENSE
-          test -s NOTICE
-          sh -n Installer/openwrt.sh
-          sh -n Installer/luci-app-lalune/root/usr/libexec/rpcd/lalune
-          node --check Installer/luci-app-lalune/root/www/luci-static/resources/view/lalune/status.js
-          python3 scripts/check_licenses.py
-          python3 - <<'PY'
-          import os, pathlib, tarfile
-          archive = pathlib.Path('Assets/openwrt/luci-app-lalune.tar.gz')
-          required = {'usr/libexec/rpcd/lalune', 'usr/share/rpcd/acl.d/luci-app-lalune.json', 'usr/share/luci/menu.d/luci-app-lalune.json', 'www/luci-static/resources/view/lalune/status.js'}
-          with tarfile.open(archive, 'r:gz') as t:
-              entries = {m.name.removeprefix('./'): m for m in t.getmembers()}
-              assert required <= entries.keys(), required - entries.keys()
-              assert entries['usr/libexec/rpcd/lalune'].mode & 0o111
-              for name in required:
-                  assert entries[name].isfile()
-                  assert t.extractfile(entries[name]).read()
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as s:
-              s.write('LuCI syntax and existing tar metadata passed. No backend/core build, SSH, router install, or execution.\n')
           PY
