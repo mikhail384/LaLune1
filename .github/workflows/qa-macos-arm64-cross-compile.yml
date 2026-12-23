@@ -1,0 +1,103 @@
+name: LaLune macOS ARM64 cross-compile QA — no publication
+'on':
+  push:
+    branches: [qa/macos-arm64-cross-compile-1133-20261223]
+    paths: [.github/workflows/qa-macos-arm64-cross-compile.yml]
+permissions:
+  contents: read
+concurrency:
+  group: lalune-macos-arm64-cross-compile-qa-${{ github.run_id }}
+  cancel-in-progress: false
+env:
+  SOURCE_SHA: '7c039c41c9b838695cdf0d51a084f8c2740296f1'
+  RUST_VERSION: '1.100.1'
+  TARGET: 'aarch64-apple-darwin'
+  JOREY_ASSET: 'lalune-jorey-macos-aarch64'
+  SOAR_ASSET: 'lalune-soar-macos-aarch64'
+jobs:
+  compile:
+    name: Compiler-only macOS ARM64 on Intel runner
+    timeout-minutes: 45
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify unchanged source and exact dependency locks
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD:Core/Jorey/Cargo.toml)" = 7d6c91a741290a9be513068446343ca090d49b51
+          test "$(git rev-parse HEAD:Core/Jorey/Cargo.lock)" = 735caa6a0f5d1a81d0d5ca1cded2b67c898d9aba
+          test "$(git rev-parse HEAD:Core/Soar/Cargo.toml)" = 14e4fa81c07c44eaf5fbff1dcc4bad7d24b610f6
+          test "$(git rev-parse HEAD:Core/Soar/Cargo.lock)" = e6ee89e0088db8eda878b6c241a86bf547416110
+          test "$RUNNER_OS" = macOS
+          test "$(uname -m)" = x86_64
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ env.TARGET }}
+      - name: Cross-compile unchanged source against the official macOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(rustc --version | cut -d' ' -f2)" = "$RUST_VERSION"
+          rustup target list --installed | grep -Fx "$TARGET"
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          test -d "$SDKROOT"
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$(xcrun --sdk macosx --find clang)"
+          export CC_aarch64_apple_darwin="$CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER"
+          export AR_aarch64_apple_darwin="$(xcrun --sdk macosx --find ar)"
+          {
+            echo "SOURCE_COMMIT=$SOURCE_SHA"
+            echo "WORKFLOW_COMMIT=$GITHUB_SHA"
+            echo "TARGET=$TARGET"
+            echo "RUNNER_OS=$RUNNER_OS"
+            echo "HOST_ARCH=$(uname -m)"
+            echo "SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version)"
+            xcodebuild -version
+            rustc -vV
+            "$CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER" --version
+          } | tee "$RUNNER_TEMP/cross-provenance.txt"
+          cargo build --locked --release --manifest-path Core/Jorey/Cargo.toml --target "$TARGET"
+          cargo build --locked --release --manifest-path Core/Soar/Cargo.toml --bin lalune-soar --target "$TARGET"
+          git diff --exit-code -- Core/Jorey/Cargo.toml Core/Jorey/Cargo.lock Core/Soar/Cargo.toml Core/Soar/Cargo.lock
+      - name: Verify ARM64 Mach-O and retain signed QA artifacts without execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage
+          install -m 755 "Core/Jorey/target/$TARGET/release/lalune-jorey" "stage/$JOREY_ASSET"
+          install -m 755 "Core/Soar/target/$TARGET/release/lalune-soar" "stage/$SOAR_ASSET"
+          cp "$RUNNER_TEMP/cross-provenance.txt" stage/BUILD_PROVENANCE.txt
+          for asset in "$JOREY_ASSET" "$SOAR_ASSET"; do
+            test -s "stage/$asset"
+            test "$(xcrun lipo -archs "stage/$asset")" = arm64
+            xcrun lipo -verify_arch arm64 "stage/$asset"
+            file "stage/$asset" | tee -a stage/BUILD_PROVENANCE.txt
+            file "stage/$asset" | grep -Eq 'Mach-O 64-bit executable arm64'
+            codesign --force --sign - "stage/$asset"
+            codesign --verify --strict "stage/$asset"
+            test "$(xcrun lipo -archs "stage/$asset")" = arm64
+          done
+      - name: Retain notices and generate immutable QA checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp LICENSE NOTICE Assets/THIRD_PARTY_NOTICES.txt stage/
+          printf '%s\n' '0.1.1' > stage/LATEST.Jorey
+          printf '%s\n' '0.1.0' > stage/LATEST.Soar
+          printf '%s\n' "$SOURCE_SHA" > stage/SOURCE_COMMIT.txt
+          printf '%s\n' 'Compiler-only candidate cross-compiled on an Intel macOS runner. ARM64 execution, runtime/network recovery and notarization not tested. Not a public release.' > stage/QA_ONLY.txt
+          cd stage
+          shasum -a 256 "$JOREY_ASSET" "$SOAR_ASSET" LICENSE NOTICE THIRD_PARTY_NOTICES.txt LATEST.Jorey LATEST.Soar SOURCE_COMMIT.txt QA_ONLY.txt BUILD_PROVENANCE.txt > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: core-compile-qa-aarch64-apple-darwin-cross
+          path: stage/
+          if-no-files-found: error
+          retention-days: 7
