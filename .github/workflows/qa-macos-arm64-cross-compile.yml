@@ -75,13 +75,13 @@ jobs:
           cp "$RUNNER_TEMP/cross-provenance.txt" stage/BUILD_PROVENANCE.txt
           for asset in "$JOREY_ASSET" "$SOAR_ASSET"; do
             test -s "stage/$asset"
-            test "$(xcrun lipo -archs "stage/$asset")" = arm64
-            xcrun lipo -verify_arch arm64 "stage/$asset"
+            test "$(xcrun lipo "stage/$asset" -archs)" = arm64
+            xcrun lipo "stage/$asset" -verify_arch arm64
             file "stage/$asset" | tee -a stage/BUILD_PROVENANCE.txt
             file "stage/$asset" | grep -Eq 'Mach-O 64-bit executable arm64'
             codesign --force --sign - "stage/$asset"
             codesign --verify --strict "stage/$asset"
-            test "$(xcrun lipo -archs "stage/$asset")" = arm64
+            test "$(xcrun lipo "stage/$asset" -archs)" = arm64
           done
       - name: Retain notices and generate immutable QA checksums
         shell: bash
