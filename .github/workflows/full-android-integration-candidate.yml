@@ -1,0 +1,393 @@
+name: Full LaLune Android integration candidate
+on:
+  push:
+    branches: [integration/upstream-routing-beta-20261226]
+    paths:
+      - '.github/workflows/full-android-integration-candidate.yml'
+      - '.github/scripts/verify_android_integration_candidate.py'
+permissions:
+  contents: read
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
+  FLUTTER_VERSION: "3.47.5"
+  RUST_VERSION: "stable"
+jobs:
+  build-android-candidate:
+    name: Universal Android candidate (native cores)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check existing signing configuration (values never printed)
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Existing Android signing configuration is present; values are not logged."
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Existing Android signing configuration is absent in this fork. No signing key will be generated and no release will be published."
+          fi
+      - name: Verify static verification script syntax
+        run: python -m py_compile .github/scripts/verify_android_integration_candidate.py
+
+      - name: Resolve upstream-style candidate version without publishing tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="1.2.9"
+          VERSION="$BASE-$(git rev-parse --short=7 HEAD)"
+          test "$GITHUB_REPOSITORY" = "mikhail384/LaLune1"
+          test "$GITHUB_REF" = "refs/heads/integration/upstream-routing-beta-20261226"
+          if git show-ref --verify --quiet "refs/tags/$VERSION"; then
+            echo "::error::Candidate tag is already present"
+            exit 1
+          fi
+          echo "LALUNE_RELEASE_TAG=$VERSION" >> "$GITHUB_ENV"
+          echo "CANDIDATE_BASE=$BASE" >> "$GITHUB_ENV"
+          python .github/scripts/stamp_version.py "$BASE"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Fix Flutter included-build Maven repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLUTTER_BIN="$(command -v flutter)"
+          FLUTTER_ROOT="$(cd "$(dirname "$FLUTTER_BIN")/.." && pwd)"
+          python .github/scripts/patch_flutter_gradle_repositories.py \
+            --github-env "$GITHUB_ENV" \
+            "$FLUTTER_ROOT"
+          install -D -m 644 .github/scripts/android-maven-mirror.init.gradle \
+            "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/lalune-maven-mirror.gradle"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Use preinstalled Android SDK
+        shell: bash
+        run: |
+          if [ -z "${ANDROID_HOME:-}" ] && [ -d "/usr/local/lib/android/sdk" ]; then
+            echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+
+      - name: Install Android NDK 27 (verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found at $SDKMANAGER"
+            ls -la "$ANDROID_HOME" || true
+            ls -la "$ANDROID_HOME/cmdline-tools" || true
+            exit 1
+          fi
+          # Accept licenses (non-fatal if already accepted)
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          # Install NDK WITHOUT suppressing errors
+          "$SDKMANAGER" "ndk;27.0.12077973"
+          NDK_DIR="$ANDROID_HOME/ndk/27.0.12077973"
+          if [ ! -x "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" ]; then
+            echo "::error::NDK 27.0.12077973 not found or incomplete at $NDK_DIR"
+            ls -la "$ANDROID_HOME/ndk/" || true
+            exit 1
+          fi
+          echo "NDK OK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      # ============================================================
+      # ============================================================
+      - name: Identify build tools
+        id: tools
+        shell: bash
+        run: |
+          tools=$(rustc -vV)
+          id=$(printf '%s\n' "$tools" | sha256sum | cut -d' ' -f1)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: csqtt_link
+        with:
+          path: Frontend/android/app/src/main/jniLibs/*/libcsqtt-link.so
+          key: android-link-ndk27.0.12077973-${{ steps.tools.outputs.id }}-${{ hashFiles('Core/csqtt-link/Cargo.*', 'Core/csqtt-link/src/**', '.github/workflows/build.yml') }}
+
+      - name: Build csqtt-link for Android (all ABIs)
+        if: steps.csqtt_link.outputs.cache-hit != 'true'
+        shell: bash
+        working-directory: Core/csqtt-link
+        run: |
+          set -euo pipefail
+          NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.0.12077973}"
+          TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          test -x "$TOOLCHAIN/bin/aarch64-linux-android24-clang" \
+            || { echo "::error::clang not found in $TOOLCHAIN/bin"; ls -la "$TOOLCHAIN/bin" || true; exit 1; }
+          export PATH="$TOOLCHAIN/bin:$PATH"
+
+          JNILIBS="$GITHUB_WORKSPACE/Frontend/android/app/src/main/jniLibs"
+
+          # ---- arm64-v8a ----
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
+          cargo build --release --target aarch64-linux-android
+          mkdir -p "$JNILIBS/arm64-v8a"
+          cp target/aarch64-linux-android/release/csqtt-link "$JNILIBS/arm64-v8a/libcsqtt-link.so"
+
+          # ---- armeabi-v7a ----
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/bin/armv7a-linux-androideabi24-clang"
+          export CC_armv7_linux_androideabi="$TOOLCHAIN/bin/armv7a-linux-androideabi24-clang"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/bin/llvm-ar"
+          cargo build --release --target armv7-linux-androideabi
+          mkdir -p "$JNILIBS/armeabi-v7a"
+          cp target/armv7-linux-androideabi/release/csqtt-link "$JNILIBS/armeabi-v7a/libcsqtt-link.so"
+
+          # ---- x86_64 ----
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/x86_64-linux-android24-clang"
+          export CC_x86_64_linux_android="$TOOLCHAIN/bin/x86_64-linux-android24-clang"
+          export AR_x86_64_linux_android="$TOOLCHAIN/bin/llvm-ar"
+          cargo build --release --target x86_64-linux-android
+          mkdir -p "$JNILIBS/x86_64"
+          cp target/x86_64-linux-android/release/csqtt-link "$JNILIBS/x86_64/libcsqtt-link.so"
+
+          echo "=== jniLibs after csqtt-link build ==="
+          ls -la "$JNILIBS"/*/libcsqtt-link.so
+
+      - name: Copy Android backend
+        shell: bash
+        run: |
+          DST="Frontend/android/app/src/main/kotlin/com/lalune/lalune"
+          mkdir -p "$DST"
+          cp Backend/Android/*.kt "$DST/"
+          ls -la "$DST"
+
+      - name: Copy assets
+        shell: bash
+        run: |
+          rm -rf Frontend/assets
+          cp -r Assets Frontend/assets
+
+      - uses: actions/cache@v4
+        id: published_cores
+        with:
+          path: |
+            Frontend/android/app/src/main/jniLibs/*/libclient-android-*.so
+            Frontend/android/app/src/main/jniLibs/*/libcsqtt219.so
+            Frontend/android/app/src/main/jniLibs/*/libcsqttr-android-*.so
+            Frontend/android/app/src/main/jniLibs/*/librovs-android-*.so
+          key: android-published-${{ hashFiles('Core/csqtt-core/release.json', 'Core/csqtt-core/release-2.1.9.json', 'Core/csqttr-core/release.json', 'Core/RoVS/release.json', 'scripts/fetch-core-asset.py', '.github/workflows/build.yml') }}
+
+      - name: Download pinned Android ToTS core
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch-core-asset.py ToTS tots-android-multiabi.zip tots-android-multiabi.zip
+      - name: Bundle Android ToTS core in jniLibs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, zipfile
+
+          with zipfile.ZipFile("tots-android-multiabi.zip") as archive:
+              for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
+                  entry = f"jniLibs/{abi}/libtots.so"
+                  destination = pathlib.Path(
+                      "Frontend/android/app/src/main/jniLibs"
+                  ) / abi / "libtots.so"
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  destination.write_bytes(archive.read(entry))
+                  destination.chmod(0o755)
+                  print(f"Bundled {destination}")
+          PY
+      - name: Download core binaries (jniLibs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Frontend/android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            python3 scripts/fetch-core-asset.py csqtt-core "libclient-android-$abi.so" "Frontend/android/app/src/main/jniLibs/$abi/libclient-android-$abi.so"
+            python3 scripts/fetch-core-asset.py csqtt-219 "libclient-android-$abi.so" "Frontend/android/app/src/main/jniLibs/$abi/libcsqtt219.so"
+            python3 scripts/fetch-core-asset.py csqttr-core "libclient-android-$abi.so" "Frontend/android/app/src/main/jniLibs/$abi/libcsqttr-android-$abi.so"
+            python3 scripts/fetch-core-asset.py RoVS "libclient-android-$abi.so" "Frontend/android/app/src/main/jniLibs/$abi/librovs-android-$abi.so"
+          done
+      - name: Build Android local DNS resolver
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.0.12077973}"
+          cargo test --locked --manifest-path Core/lalune-dns/Cargo.toml
+          bash scripts/build-lalune-dns-android.sh "$ndk" Frontend/android/app/src/main/jniLibs
+
+      - name: Build Android Soar core
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.0.12077973}"
+          bash scripts/build-soar-android.sh "$ndk" Frontend/android/app/src/main/jniLibs
+
+      - name: Build Android Jorey core
+        shell: bash
+        run: |
+          set -euo pipefail
+          # LuaJIT's ARMv7 code generator is a 32-bit host executable.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-multilib
+          ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.0.12077973}"
+          bash scripts/build-jorey-android.sh "$ndk" Frontend/android/app/src/main/jniLibs
+
+      - name: Copy Lua scripts to assets
+        shell: bash
+        run: |
+          mkdir -p Frontend/android/app/src/main/assets
+          cp Core/SmartTunnel.lua   Frontend/android/app/src/main/assets/SmartTunnel.lua
+          cp Core/csqtt_decode.lua  Frontend/android/app/src/main/assets/csqtt_decode.lua
+
+      - name: Install Pillow for launcher icons
+        run: python -m pip install --upgrade pip Pillow
+
+      - name: Generate icons (foreground + ico)
+        run: python make_icons.py
+
+      - name: Flutter pub get
+        working-directory: Frontend
+        run: flutter pub get
+
+      - name: Generate launcher icons (mipmap + AppIcon)
+        working-directory: Frontend
+        run: flutter pub run flutter_launcher_icons
+
+
+      - name: Assemble complete license notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Output Frontend/android/app/src/main/assets
+          {
+            cat NOTICE
+            printf '\n\nRoVS bundled core: Copyright 2026 amurcanov; PolyForm Noncommercial 1.0.0. Source: https://github.com/Endlad2/RoVS/tree/3595de7483463b8bb47e90e4eeca8b8475d6f562\n'
+            for license in LICENSE LICENSES/*.txt; do
+              printf '\n\n===== %s =====\n' "$license"
+              cat "$license"
+            done
+          } > Output/THIRD_PARTY_NOTICES.txt
+          cp Output/THIRD_PARTY_NOTICES.txt Frontend/android/app/src/main/assets/
+          cp LICENSE Output/LICENSE.txt
+          cp NOTICE Output/NOTICE.txt
+      - name: Build full unsigned Android release candidate
+        working-directory: Frontend
+        env:
+          LALUNE_CI_UNSIGNED: "true"
+        run: |
+          set -euo pipefail
+          flutter build apk --release --no-pub --dart-define="LALUNE_RELEASE_TAG=$LALUNE_RELEASE_TAG" --dart-define="LALUNE_RELEASE_REPOSITORY=mikhail384/LaLune1"
+          cp build/app/outputs/flutter-apk/app-release.apk ../android-unsigned.apk
+      - name: Sign candidate with existing release CI key only
+        if: steps.signing.outputs.available == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${ANDROID_KEYSTORE_BASE64:?Missing Android keystore}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing Android keystore password}"
+          : "${ANDROID_KEY_PASSWORD:?Missing Android key password}"
+          keystore=$(mktemp "$RUNNER_TEMP/lalune-keystore.XXXXXX")
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          build_tools=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+          mkdir -p Output
+          zipalign="$(dirname "$build_tools")/zipalign"
+          aligned="$(mktemp "$RUNNER_TEMP/lalune-aligned.XXXXXX")"
+          trap 'rm -f "$keystore" "$aligned"' EXIT
+          "$zipalign" -f -P 16 4 android-unsigned.apk "$aligned"
+          "$build_tools" sign --ks "$keystore" --ks-key-alias my-key \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+            --out Output/LaLune-Android.apk "$aligned"
+
+
+      - name: Check APK and previous published signatures
+        if: steps.signing.outputs.available == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools_dir=$(dirname "$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)")
+          "$tools_dir/zipalign" -c -P 16 4 Output/LaLune-Android.apk
+          python3 .github/scripts/verify_android_integration_candidate.py \
+            --apk Output/LaLune-Android.apk --aapt "$tools_dir/aapt" --apksigner "$tools_dir/apksigner" \
+            --tag "$LALUNE_RELEASE_TAG" --commit "$GITHUB_SHA" --report Output/ANDROID_VERIFICATION.json
+          (
+            cd Output
+            sha256sum LaLune-Android.apk THIRD_PARTY_NOTICES.txt LICENSE.txt NOTICE.txt ANDROID_VERIFICATION.json > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.available == 'true'
+        with:
+          name: LaLune-Android-full-verified-candidate
+          path: Output/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Check unsigned APK inventory if signing configuration is absent
+        if: steps.signing.outputs.available == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location('verify', '.github/scripts/verify_android_integration_candidate.py')
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          cores = module.verify_native(Path('android-unsigned.apk'), Path('Output/THIRD_PARTY_NOTICES.txt'))
+          import json
+          Path('Output/UNSIGNED_INVENTORY.json').write_text(json.dumps({'result':'NOT_RELEASE_READY_UNSIGNED', 'native_components':cores, 'sha256':module.sha256(Path('android-unsigned.apk'))}, indent=2))
+          print('Verified native core inventory, not the signing or upgrade gate:', len(cores))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.available == 'false'
+        with:
+          name: LaLune-Android-unsigned-NOT-FOR-RELEASE
+          path: |
+            android-unsigned.apk
+            Output/UNSIGNED_INVENTORY.json
+            Output/THIRD_PARTY_NOTICES.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Fail release gate if signing is unavailable
+        if: steps.signing.outputs.available == 'false'
+        run: |
+          echo "::error::Existing Android signing secrets are unavailable; candidate is not an installable release."
+          exit 1

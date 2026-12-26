@@ -2,6 +2,11 @@ name: Validate integrated routing and beta channel
 on:
   push:
     branches: [integration/upstream-routing-beta-20261226]
+    paths-ignore:
+      - '.github/workflows/full-android-integration-candidate.yml'
+      - '.github/workflows/qa-routing-beta-integration.yml'
+      - '.github/scripts/verify_android_integration_candidate.py'
+      - 'docs/integration-routing-beta-20261226.md'
   workflow_dispatch:
 permissions:
   contents: read
