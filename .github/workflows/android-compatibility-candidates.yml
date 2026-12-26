@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/android-compatibility-candidates.yml'
       - '.github/scripts/stage_verified_android_cores.py'
+      - 'Frontend/android/app/build.gradle.kts'
 permissions:
   contents: read
   actions: read

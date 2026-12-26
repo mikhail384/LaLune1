@@ -60,6 +60,14 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        if (legacyJ5Package) {
+            // Some Flutter plugins ship additional ABIs even with a single
+            // --target-platform. Keep the historical J5 package strictly ARMv7.
+            ndk {
+                abiFilters.clear()
+                abiFilters.add("armeabi-v7a")
+            }
+        }
     }
 
     signingConfigs {
