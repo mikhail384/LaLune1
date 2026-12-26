@@ -61,19 +61,22 @@ jobs:
           mkdir release
           for variant in test j5; do
             if [[ "$variant" == test ]]; then
-              asset=LaLune-Android.apk; pkg=com.lalune.lalune.test; apk_sha="$TEST_APK_SHA"; report_sha="$TEST_REPORT_SHA"; count=30
+              asset=LaLune-Android.apk; pkg=com.lalune.lalune.test; apk_sha="$TEST_APK_SHA"; report_sha="$TEST_REPORT_SHA"; count=30; idsig_sha=9eb2a1b91b94f795a187ada228810c360b9935f571f81721b76bc762519b19b3
             else
-              asset=LaLune-J5.apk; pkg=com.lalune.lalune.j5; apk_sha="$J5_APK_SHA"; report_sha="$J5_REPORT_SHA"; count=10
+              asset=LaLune-J5.apk; pkg=com.lalune.lalune.j5; apk_sha="$J5_APK_SHA"; report_sha="$J5_REPORT_SHA"; count=10; idsig_sha=37fd9cd32923e178fbcf54e5e97810703dbd1402eb8196417e5a6c7b0c5e05b8
             fi
             report="ANDROID_VERIFICATION-$variant.json"
             (
               cd "candidate-$variant"
-              test "$(find . -maxdepth 1 -type f | wc -l)" = 6
-              for n in "$asset" "$report" THIRD_PARTY_NOTICES.txt LICENSE.txt NOTICE.txt SHA256SUMS; do
+              # apksigner emits an independently reviewed v4 sidecar. Retain the exact
+              # seven-file artifact gate but publish only the v2/v3 signed APK itself.
+              test "$(find . -maxdepth 1 -type f | wc -l)" = 7
+              for n in "$asset" "$asset.idsig" "$report" THIRD_PARTY_NOTICES.txt LICENSE.txt NOTICE.txt SHA256SUMS; do
                 test -f "$n" && test ! -L "$n"
               done
               echo "$apk_sha  $asset" | sha256sum -c
               echo "$report_sha  $report" | sha256sum -c
+              echo "$idsig_sha  $asset.idsig" | sha256sum -c
               test "$(sha256sum "$asset" "$report" THIRD_PARTY_NOTICES.txt LICENSE.txt NOTICE.txt)" = "$(cat SHA256SUMS)"
               jq -e --arg sha "$SOURCE_SHA" --arg tag "$RELEASE_TAG" --arg digest "$apk_sha" --arg pkg "$pkg" --arg cert "$CERT_SHA" --argjson count "$count" '
                 .result=="PASS_SIGNED_COMPATIBILITY_RELEASE_CANDIDATE" and .source_commit==$sha and .release_tag==$tag and
