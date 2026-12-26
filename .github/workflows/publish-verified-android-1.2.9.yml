@@ -1,0 +1,149 @@
+name: Publish verified LaLune Android 1.2.9 prerelease
+on:
+  push:
+    branches: [release-ci/android-1.2.9-f5ab0b9]
+    paths: ['.github/workflows/publish-verified-android-1.2.9.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_SHA: f5ab0b9f97958327b064d57549dca2587dbaaa2e
+      SOURCE_RUN: '51974669646'
+      QA_RUN: '51974669630'
+      SIGNER_SHA: c4f0f535bfd29be8158638bf7c65eee1525e47f8
+      SIGNER_RUN: '51975831880'
+      RELEASE_TAG: 1.2.9-f5ab0b9
+      TEST_SIGNED_ARTIFACT: '17922334997'
+      TEST_DIGEST: 'sha256:ec359cc4ae5f82bbef8cd4d28c723bc64bdf9ba57078e754936b55b18dacb0bc'
+      TEST_APK_SHA: 'fb11e5c4b0e0f596a3f46d03459870eaf7272273d88b149263515b0406becbd4'
+      TEST_REPORT_SHA: '01c14cf9b04342843deb51a8bfb35073b456a57f7f1b23d16c6b5578cc09bfeb'
+      J5_SIGNED_ARTIFACT: '17922717237'
+      J5_DIGEST: 'sha256:06e3036775b2db0e7cf84401dbb946fff1077a9c175b5e5f8c1ec6672dc9fe24'
+      J5_APK_SHA: 'd1141b314386b5ada221765129c1afc271785e156be9c2835645eb0ff52a8d06'
+      J5_REPORT_SHA: '2976b307f7cba78a422ef57ba2dbd81830090f6718d4a022103bd6d5b8408072'
+      CERT_SHA: 2d049715dba57f5ae7f566c436cdca1d775131a153a6f0017468f87300ad37a0
+    steps:
+      - name: Confirm exact successful source and signing runs and immutable artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "mikhail384/LaLune1"
+          test "$GITHUB_REF" = "refs/heads/release-ci/android-1.2.9-f5ab0b9"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg sha "$SOURCE_SHA" '.head_sha==$sha and .conclusion=="success" and .workflow_id==469347456 and .head_branch=="integration/upstream-routing-beta-20261226"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QA_RUN" | jq -e --arg sha "$SOURCE_SHA" '.head_sha==$sha and .conclusion=="success" and .workflow_id==469293375'
+          gh api "repos/mikhail384/LaLune/actions/runs/$SIGNER_RUN" | jq -e --arg sha "$SIGNER_SHA" '.head_sha==$sha and .conclusion=="success" and .workflow_id==469365947 and .head_branch=="qa/sign-1.2.9-f5ab0b9"'
+          gh api "repos/mikhail384/LaLune/actions/artifacts/$TEST_SIGNED_ARTIFACT" | jq -e --arg digest "$TEST_DIGEST" --argjson run "$SIGNER_RUN" '.name=="LaLune-1.2.9-signed-test" and .digest==$digest and .expired==false and .workflow_run.id==$run'
+          gh api "repos/mikhail384/LaLune/actions/artifacts/$J5_SIGNED_ARTIFACT" | jq -e --arg digest "$J5_DIGEST" --argjson run "$SIGNER_RUN" '.name=="LaLune-1.2.9-signed-j5" and .digest==$digest and .expired==false and .workflow_run.id==$run'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: LaLune-1.2.9-signed-test
+          path: candidate-test
+          repository: mikhail384/LaLune
+          run-id: 51975831880
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: LaLune-1.2.9-signed-j5
+          path: candidate-j5
+          repository: mikhail384/LaLune
+          run-id: 51975831880
+          github-token: ${{ github.token }}
+      - name: Verify the independently reviewed signed payloads and generate release checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          B=$(dirname "$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)")
+          mkdir release
+          for variant in test j5; do
+            if [[ "$variant" == test ]]; then
+              asset=LaLune-Android.apk; pkg=com.lalune.lalune.test; apk_sha="$TEST_APK_SHA"; report_sha="$TEST_REPORT_SHA"; count=30
+            else
+              asset=LaLune-J5.apk; pkg=com.lalune.lalune.j5; apk_sha="$J5_APK_SHA"; report_sha="$J5_REPORT_SHA"; count=10
+            fi
+            report="ANDROID_VERIFICATION-$variant.json"
+            (
+              cd "candidate-$variant"
+              test "$(find . -maxdepth 1 -type f | wc -l)" = 6
+              for n in "$asset" "$report" THIRD_PARTY_NOTICES.txt LICENSE.txt NOTICE.txt SHA256SUMS; do
+                test -f "$n" && test ! -L "$n"
+              done
+              echo "$apk_sha  $asset" | sha256sum -c
+              echo "$report_sha  $report" | sha256sum -c
+              test "$(sha256sum "$asset" "$report" THIRD_PARTY_NOTICES.txt LICENSE.txt NOTICE.txt)" = "$(cat SHA256SUMS)"
+              jq -e --arg sha "$SOURCE_SHA" --arg tag "$RELEASE_TAG" --arg digest "$apk_sha" --arg pkg "$pkg" --arg cert "$CERT_SHA" --argjson count "$count" '
+                .result=="PASS_SIGNED_COMPATIBILITY_RELEASE_CANDIDATE" and .source_commit==$sha and .release_tag==$tag and
+                .application_id==$pkg and .version_code==1002009 and .signed_sha256==$digest and
+                .expected_certificate_sha256==$cert and .signature_v2_verified and .alignment_verified and .apk_payload_unchanged and
+                (.native_components|length)==$count and (.prior_release_compatibility|length)==2 and
+                ([.prior_release_compatibility[] | (.application_id==$pkg and .version_code<1002009 and .certificate_sha256==$cert and .permissions_match)] | all)
+              ' "$report"
+              "$B/apksigner" verify --verbose --print-certs --min-sdk-version 24 "$asset" > "$RUNNER_TEMP/cert-$variant"
+              test "$(sed -n 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p' "$RUNNER_TEMP/cert-$variant" | tr '[:upper:]' '[:lower:]' | sort -u)" = "$CERT_SHA"
+              "$B/zipalign" -c -P 16 4 "$asset"
+              "$B/aapt" dump badging "$asset" | grep -F "package: name='$pkg' versionCode='1002009' versionName='1.2.9'"
+            )
+            cp "candidate-$variant/$asset" "candidate-$variant/$report" release/
+          done
+          for name in THIRD_PARTY_NOTICES.txt LICENSE.txt NOTICE.txt; do
+            cmp "candidate-test/$name" "candidate-j5/$name"
+            cp "candidate-test/$name" release/
+          done
+          (cd release && sha256sum LaLune-Android.apk LaLune-J5.apk ANDROID_VERIFICATION-test.json ANDROID_VERIFICATION-j5.json THIRD_PARTY_NOTICES.txt LICENSE.txt NOTICE.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Prepare explicit Android-only prerelease and prevent tag collision
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/existing-releases"
+          if grep -Fxq "$RELEASE_TAG" "$RUNNER_TEMP/existing-releases"; then
+            echo "::error::Release already exists; refusing to overwrite"
+            exit 1
+          fi
+          existing_tags="$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$RELEASE_TAG")"
+          test -z "$existing_tags"
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          Платформы: Android
+
+          **Предварительная сборка для добровольного тестирования, не стабильный релиз.** Объединена актуальная версия разработчика с совместимыми изменениями из наших QA-веток.
+
+          ### Изменения
+          - Импорт и экспорт правил маршрутизации: локальный версионированный JSON, проверка правил перед сохранением. Пароли, токены и профили не экспортируются.
+          - Переключатель бета-релизов: по умолчанию стабильный канал, сохранение выбора, правильный APK только для ID текущего приложения.
+          - Сохранены изменения Android network recovery, темы, поддержка старых Android и долгого нажатия плитки быстрых настроек.
+
+          ### APK
+          - `LaLune-Android.apk` — Android 7.0+, universal arm64-v8a / armeabi-v7a / x86_64, исторический пакет `com.lalune.lalune.test`, 30 проверенных native core binaries.
+          - `LaLune-J5.apk` — Android 7.0+, строго ARMv7, исторический пакет `com.lalune.lalune.j5`, 10 проверенных native core binaries.
+          - Для обоих версия 1.2.9 (1002009), существующий сертификат и разрешения совпадают с опубликованными APK 1.1.32/1.1.33 соответствующего ID. Обновление не требует удаления приложения по критериям package/certificate/versionCode; фактическое обновление на устройстве ещё не выполнялось. Это не APK обычного `com.lalune.lalune` от upstream.
+          - Контрольные суммы, состав ядер, исходный коммит, разрешения и подписи отражены в `SHA256SUMS` и двух `ANDROID_VERIFICATION-*.json`.
+
+          Автовосстановление соединения и полная работа VPN на физических устройствах этой версии ещё не подтверждены. Не заменяйте рабочее приложение на критических устройствах без резервной копии и тестирования. iOS, Windows, Linux, macOS и OpenWRT в выпуск не входят. Некоммерческий тестовый выпуск, лицензии и NOTICE/THIRD_PARTY_NOTICES включены.
+
+          Исходники: f5ab0b9f97958327b064d57549dca2587dbaaa2e. Проверки: source CI 51974669646, QA 51974669630, isolated signing 51975831880.
+          NOTES
+      - name: Create draft, verify exact uploaded assets and publish prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --draft --prerelease --title "LaLune 1.2.9 · Android QA" --notes-file "$RUNNER_TEMP/release-notes.md" release/LaLune-Android.apk release/LaLune-J5.apk release/ANDROID_VERIFICATION-test.json release/ANDROID_VERIFICATION-j5.json release/THIRD_PARTY_NOTICES.txt release/LICENSE.txt release/NOTICE.txt release/SHA256SUMS
+          release_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")"
+          test -n "$release_id"
+          for attempt in 1 2 3 4; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/release.json"
+            if jq -e '(.assets|length)==8 and ([.assets[].digest]|all(.!=null))' "$RUNNER_TEMP/release.json" >/dev/null; then break; fi
+            sleep 5
+          done
+          jq -e --arg tag "$RELEASE_TAG" --arg sha "$SOURCE_SHA" '.draft and .prerelease and .tag_name==$tag and .target_commitish==$sha and (.assets|length)==8' "$RUNNER_TEMP/release.json"
+          for file in release/*; do
+            name="$(basename "$file")"; sha="$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --arg name "$name" --arg digest "sha256:$sha" '[.assets[] | select(.name==$name and .digest==$digest and .state=="uploaded")] | length==1' "$RUNNER_TEMP/release.json"
+          done
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/published.json"
+          jq -e --arg tag "$RELEASE_TAG" '.draft==false and .prerelease==true and .tag_name==$tag and (.assets|length)==8' "$RUNNER_TEMP/published.json"
+          gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" | jq -e --arg sha "$SOURCE_SHA" '.sha==$sha'
+          echo "Published verified Android prerelease https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG"
