@@ -1,0 +1,118 @@
+name: Build Android 1.2.9 historical package variants
+on:
+  push:
+    branches: [integration/upstream-routing-beta-20261226]
+    paths:
+      - '.github/workflows/android-compatibility-candidates.yml'
+      - '.github/scripts/stage_verified_android_cores.py'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: test
+            preview: 'true'
+            j5: 'false'
+            targets: android-arm,android-arm64,android-x64
+          - variant: j5
+            preview: 'false'
+            j5: 'true'
+            targets: android-arm
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
+      LALUNE_CI_UNSIGNED: 'true'
+      LALUNE_ANDROID_PREVIEW: ${{ matrix.preview }}
+      LALUNE_ANDROID_J5: ${{ matrix.j5 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify immutable previously built core artifact provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = mikhail384/LaLune1
+          test "$GITHUB_REF" = refs/heads/integration/upstream-routing-beta-20261226
+          gh api repos/mikhail384/LaLune1/actions/artifacts/17921661567 | jq -e '.name=="LaLune-Android-unsigned-NOT-FOR-RELEASE" and .expired==false and .digest=="sha256:8982dc3760d7d0c90dcb5b938f80e9ecbc2b2be326b7c2b7c46140c06a98fa6d" and .workflow_run.id==51970031309 and .workflow_run.head_sha=="dcc1558c3c20b92e19c20622a6ff351c1740b3bd"'
+          python -m py_compile .github/scripts/stage_verified_android_cores.py
+          echo "LALUNE_RELEASE_TAG=1.2.9-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          python .github/scripts/stamp_version.py 1.2.9
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: LaLune-Android-unsigned-NOT-FOR-RELEASE
+          path: base-input
+          repository: mikhail384/LaLune1
+          run-id: 51970031309
+          github-token: ${{ github.token }}
+      - name: Stage exact verified core bytes and prepare source checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          python .github/scripts/stage_verified_android_cores.py --base base-input --variant "${{ matrix.variant }}" --stage Frontend/android/app/src/main/jniLibs
+          DST=Frontend/android/app/src/main/kotlin/com/lalune/lalune
+          mkdir -p "$DST" Frontend/android/app/src/main/assets Output
+          cp Backend/Android/*.kt "$DST/"
+          cp -r Assets Frontend/assets
+          cp Core/SmartTunnel.lua Core/csqtt_decode.lua Frontend/android/app/src/main/assets/
+          cp base-input/Output/THIRD_PARTY_NOTICES.txt Frontend/android/app/src/main/assets/
+          cp base-input/Output/THIRD_PARTY_NOTICES.txt Output/
+          cp LICENSE Output/LICENSE.txt
+          cp NOTICE Output/NOTICE.txt
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.5'
+          channel: stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Gradle repositories and icons
+        run: |
+          set -euo pipefail
+          FLUTTER_BIN="$(command -v flutter)"
+          FLUTTER_ROOT="$(cd "$(dirname "$FLUTTER_BIN")/.." && pwd)"
+          python .github/scripts/patch_flutter_gradle_repositories.py --github-env "$GITHUB_ENV" "$FLUTTER_ROOT"
+          install -D -m 644 .github/scripts/android-maven-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/lalune-maven-mirror.gradle"
+          python -m pip install Pillow
+          python make_icons.py
+      - name: Verify new release updater behavior and resolve packages
+        working-directory: Frontend
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter test test/release_updates_test.dart
+          flutter pub run flutter_launcher_icons
+      - name: Compile Flutter and Android source for the historical package variant
+        working-directory: Frontend
+        run: |
+          set -euo pipefail
+          flutter build apk --release --no-pub --target-platform "${{ matrix.targets }}" --dart-define="LALUNE_RELEASE_TAG=$LALUNE_RELEASE_TAG" --dart-define="LALUNE_RELEASE_REPOSITORY=mikhail384/LaLune1"
+          cp build/app/outputs/flutter-apk/app-release.apk ../Output/android-unsigned.apk
+      - name: Verify application ID, all expected core hashes, version and APK resources
+        run: |
+          set -euo pipefail
+          tools_dir=$(dirname "$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)")
+          python .github/scripts/stage_verified_android_cores.py --base base-input --variant "${{ matrix.variant }}" --apk Output/android-unsigned.apk --aapt "$tools_dir/aapt" --report Output/COMPAT_INVENTORY.json --tag "$LALUNE_RELEASE_TAG" --commit "$GITHUB_SHA"
+          if "$tools_dir/apksigner" verify Output/android-unsigned.apk >/dev/null 2>&1; then
+            echo "::error::Input must remain unsigned until the isolated signing job"
+            exit 1
+          fi
+          (cd Output && sha256sum android-unsigned.apk COMPAT_INVENTORY.json THIRD_PARTY_NOTICES.txt LICENSE.txt NOTICE.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LaLune-compat-unsigned-${{ matrix.variant }}
+          path: Output/
+          if-no-files-found: error
+          retention-days: 7

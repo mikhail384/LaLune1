@@ -36,37 +36,122 @@ http.Response _payload({
 );
 
 void main() {
-  test('hides an update when the release does not list this platform', () async {
-    Map<String, Object> release(String tag, String body) => {
-      'tag_name': tag,
-      'draft': false,
-      'prerelease': false,
-      'published_at': _date,
-      'body': body,
-      'assets': [],
-    };
-    final client = MockClient((request) async {
-      if (request.url.path.endsWith('/latest')) {
-        return _payload(tag: '1.2.0', body: 'Платформы: iOS');
-      }
-      return http.Response.bytes(
-        utf8.encode(
-          jsonEncode([
-            release('1.2.0', 'Платформы: iOS'),
-            release('1.1.9', 'Платформы: Android'),
-          ]),
-        ),
-        200,
-        headers: {'content-type': 'application/json; charset=utf-8'},
-      );
-    });
-    final result = await ReleaseUpdates(
-      client,
-      installedTag: '1.0.0',
-      platform: 'android',
-    ).check();
-    expect(result.update?.tag, '1.1.9');
+  test('fork Android installer preserves historical package variants', () {
+    const fork = 'mikhail384/LaLune1';
+    expect(
+      ReleaseInstall.androidAssetForPackage(
+        'com.lalune.lalune.test',
+        repository: fork,
+      ),
+      'LaLune-Android.apk',
+    );
+    expect(
+      ReleaseInstall.androidAssetForPackage(
+        'com.lalune.lalune.j5',
+        repository: fork,
+      ),
+      'LaLune-J5.apk',
+    );
+    expect(
+      ReleaseInstall.androidAssetForPackage(
+        'com.lalune.lalune',
+        repository: fork,
+      ),
+      isNull,
+    );
+    expect(
+      ReleaseInstall.androidAssetForPackage(
+        'com.lalune.lalune.j5',
+        repository: 'Endlad2/LaLune',
+      ),
+      isNull,
+    );
+    expect(
+      ReleaseInstall.androidAssetForPackage(
+        'com.lalune.lalune',
+        repository: 'Endlad2/LaLune',
+      ),
+      'LaLune-Android.apk',
+    );
+    expect(
+      ReleaseInstall.androidAssetForPackage(null, repository: fork),
+      isNull,
+    );
   });
+
+  test('installer admits only the configured repository and exact release asset URL', () {
+    final good =
+        'https://github.com/mikhail384/LaLune1/releases/download/1.2.9-abcdef0/LaLune-J5.apk';
+    ReleaseAsset asset(String link) => ReleaseAsset(
+      name: 'LaLune-J5.apk',
+      url: Uri.parse(link),
+      size: 1024,
+      sha256: 'a' * 64,
+    );
+    expect(
+      ReleaseInstall.trustedAssetUrl(
+        asset(good),
+        repository: 'mikhail384/LaLune1',
+      ),
+      isTrue,
+    );
+    expect(
+      ReleaseInstall.trustedAssetUrl(asset(good), repository: 'Endlad2/LaLune'),
+      isFalse,
+    );
+    for (final bad in [
+      good.replaceFirst('github.com', 'github.com.evil.example'),
+      good.replaceFirst('https:', 'http:'),
+      '$good?token=hidden',
+      '$good#fragment',
+      good.replaceFirst('LaLune-J5.apk', 'LaLune-Android.apk'),
+      good.replaceFirst('1.2.9-abcdef0', '../latest'),
+      good.replaceFirst('mikhail384', 'other'),
+    ]) {
+      expect(
+        ReleaseInstall.trustedAssetUrl(
+          asset(bad),
+          repository: 'mikhail384/LaLune1',
+        ),
+        isFalse,
+      );
+    }
+  });
+
+  test(
+    'hides an update when the release does not list this platform',
+    () async {
+      Map<String, Object> release(String tag, String body) => {
+        'tag_name': tag,
+        'draft': false,
+        'prerelease': false,
+        'published_at': _date,
+        'body': body,
+        'assets': [],
+      };
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/latest')) {
+          return _payload(tag: '1.2.0', body: 'Платформы: iOS');
+        }
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode([
+              release('1.2.0', 'Платформы: iOS'),
+              release('1.1.9', 'Платформы: Android'),
+            ]),
+          ),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+      final result = await ReleaseUpdates(
+        client,
+        installedTag: '1.0.0',
+        platform: 'android',
+      ).check();
+      expect(result.update?.tag, '1.1.9');
+    },
+  );
 
   test('shows an update when the platform is listed', () async {
     final client = MockClient(
@@ -110,13 +195,12 @@ void main() {
           200,
         ),
       );
-      final result =
-          await ReleaseUpdates(
-            client,
-            installedTag: '1.1.7-1b3ffd4',
-            includePreviews: true,
-            acceptAssets: (assets) => assets.containsKey('LaLune-Android.apk'),
-          ).check();
+      final result = await ReleaseUpdates(
+        client,
+        installedTag: '1.1.7-1b3ffd4',
+        includePreviews: true,
+        acceptAssets: (assets) => assets.containsKey('LaLune-Android.apk'),
+      ).check();
       expect(result.latestTag, '1.1.8-eca2c3b');
       expect(result.update!.assets['LaLune-Android.apk'], isNotNull);
     },
@@ -160,18 +244,13 @@ void main() {
         200,
       );
     });
-    final result =
-        await ReleaseUpdates(
-          client,
-          installedTag: '1.1.19',
-          acceptAssets:
-              (assets) =>
-                  ReleaseInstall.matchingAsset(
-                    assets,
-                    'LaLune-Linux-arm64.zip',
-                  ) !=
-                  null,
-        ).check();
+    final result = await ReleaseUpdates(
+      client,
+      installedTag: '1.1.19',
+      acceptAssets: (assets) =>
+          ReleaseInstall.matchingAsset(assets, 'LaLune-Linux-arm64.zip') !=
+          null,
+    ).check();
     expect(result.update?.tag, '1.1.20');
   });
 
@@ -185,8 +264,10 @@ void main() {
         );
         return _payload();
       });
-      final result =
-          await ReleaseUpdates(client, installedTag: '1.0.0').check();
+      final result = await ReleaseUpdates(
+        client,
+        installedTag: '1.0.0',
+      ).check();
       final update = result.update!;
       expect(update.name, 'Версия 1.0.1');
       expect(update.changelog, 'Исправлена кнопка подключения');
@@ -216,13 +297,14 @@ void main() {
       ('2026-12-08T11:00:00Z', false),
     ]) {
       final client = MockClient(
-        (request) async =>
-            request.url.path.endsWith('/latest')
-                ? _payload()
-                : _payload(tag: current, date: date),
+        (request) async => request.url.path.endsWith('/latest')
+            ? _payload()
+            : _payload(tag: current, date: date),
       );
-      final result =
-          await ReleaseUpdates(client, installedTag: current).check();
+      final result = await ReleaseUpdates(
+        client,
+        installedTag: current,
+      ).check();
       expect(result.update != null, newer);
     }
   });
@@ -283,25 +365,23 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: Builder(
-            builder:
-                (context) => TextButton(
-                  onPressed:
-                      () => showReleaseUpdate(
-                        context,
-                        UpdateInfo(
-                          tag: _tag,
-                          name: 'Версия 1.0.1',
-                          url: url,
-                          changelog: 'Исправлена кнопка подключения',
-                          publishedAt: DateTime.parse(_date),
-                        ),
-                        openRelease: (uri) async {
-                          opened = uri;
-                          return true;
-                        },
-                      ),
-                  child: const Text('Проверить'),
+            builder: (context) => TextButton(
+              onPressed: () => showReleaseUpdate(
+                context,
+                UpdateInfo(
+                  tag: _tag,
+                  name: 'Версия 1.0.1',
+                  url: url,
+                  changelog: 'Исправлена кнопка подключения',
+                  publishedAt: DateTime.parse(_date),
                 ),
+                openRelease: (uri) async {
+                  opened = uri;
+                  return true;
+                },
+              ),
+              child: const Text('Проверить'),
+            ),
           ),
         ),
       ),

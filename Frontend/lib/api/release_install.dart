@@ -9,13 +9,69 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/update_info.dart';
+import 'release_updates.dart';
 
 class ReleaseInstall {
   static const _native = MethodChannel('com.lalune/native');
 
+  /// Only the repository's own Android package may receive its installer.
+  /// An Android ABI alone does not identify a package (Honor and J5 builds
+  /// intentionally retain their historical, separate application IDs).
+  static String? androidAssetForPackage(
+    String? package, {
+    String repository = releaseRepository,
+  }) {
+    if (repository == 'mikhail384/LaLune1') {
+      return switch (package) {
+        'com.lalune.lalune.test' => 'LaLune-Android.apk',
+        'com.lalune.lalune.j5' => 'LaLune-J5.apk',
+        _ => null,
+      };
+    }
+    return repository == 'Endlad2/LaLune' && package == 'com.lalune.lalune'
+        ? 'LaLune-Android.apk'
+        : null;
+  }
+
+  static bool trustedAssetUrl(
+    ReleaseAsset asset, {
+    String repository = releaseRepository,
+  }) {
+    final url = asset.url;
+    final parts = url.pathSegments;
+    final repo = repository.split('/');
+    if (repository != 'Endlad2/LaLune' && repository != 'mikhail384/LaLune1')
+      return false;
+    return url.scheme == 'https' &&
+        url.host == 'github.com' &&
+        url.port == 443 &&
+        url.userInfo.isEmpty &&
+        !url.hasQuery &&
+        !url.hasFragment &&
+        parts.length == 6 &&
+        parts[0] == repo[0] &&
+        parts[1] == repo[1] &&
+        parts[2] == 'releases' &&
+        parts[3] == 'download' &&
+        RegExp(r'^v?\d+\.\d+(?:\.\d+)?(?:-[a-fA-F0-9]{7,40})?$')
+            .hasMatch(parts[4]) &&
+        RegExp(r'^[A-Za-z0-9][A-Za-z0-9_.-]+$').hasMatch(parts[5]) &&
+        parts[5] == asset.name &&
+        asset.size > 0 &&
+        asset.size <= 2 * 1024 * 1024 * 1024;
+  }
+
   static Future<String?> preferredAssetName() async {
     final abi = Abi.current();
-    if (Platform.isAndroid) return 'LaLune-Android.apk';
+    if (Platform.isAndroid) {
+      try {
+        final package = await _native.invokeMethod<String>('getAndroidPackage');
+        return androidAssetForPackage(package);
+      } catch (_) {
+        // Missing native identity must not select a different package.
+        return null;
+      }
+    }
     if (Platform.isWindows && abi == Abi.windowsX64) {
       return 'LaLune-Windows.zip';
     }
@@ -115,15 +171,7 @@ class ReleaseInstall {
     String status,
     void Function(String, double?) progress,
   ) async {
-    if (asset.url.scheme != 'https' ||
-        asset.url.host != 'github.com' ||
-        asset.url.port != 443 ||
-        asset.url.userInfo.isNotEmpty ||
-        !RegExp(
-          r'^/Endlad2/LaLune/releases/download/v?\d+\.\d+(?:\.\d+)?(?:-[a-fA-F0-9]{7,40})?/[a-zA-Z0-9_.-]+$',
-        ).hasMatch(asset.url.path) ||
-        asset.url.pathSegments.last != asset.name ||
-        asset.size > 2 * 1024 * 1024 * 1024) {
+    if (!trustedAssetUrl(asset)) {
       throw const FormatException('Недопустимый источник обновления');
     }
     final file = File('${dir.path}/${asset.name}');

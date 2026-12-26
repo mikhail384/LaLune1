@@ -385,6 +385,7 @@ class MainActivity : FlutterActivity() {
                     result.success(LaLuneVpnService.killSwitch(this))
                 }
                 "getApiPort" -> result.success(apiPort)
+                "getAndroidPackage" -> result.success(packageName)
                 "isBackendAlive" -> {
                     scope.launch {
                         val alive = isBackendAlive(applicationContext)
@@ -453,7 +454,8 @@ class MainActivity : FlutterActivity() {
                     try {
                         val root = java.io.File(cacheDir, "lalune-updates").canonicalFile
                         val apk = java.io.File(call.argument<String>("path").orEmpty()).canonicalFile
-                        require(apk.parentFile?.parentFile == root && apk.name == "LaLune-Android.apk" && apk.isFile)
+                        val expectedName = if (packageName == "com.lalune.lalune.j5") "LaLune-J5.apk" else "LaLune-Android.apk"
+                        require(apk.parentFile?.parentFile == root && apk.name == expectedName && apk.isFile)
                         verifyUpdateApk(apk)
                         if (android.os.Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
                             pendingUpdate = apk

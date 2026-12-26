@@ -32,6 +32,8 @@ val releaseKeystorePath = releaseSigningProperties.getProperty(
 
 // Separate preview package, without sharing production data or loopback port.
 val sideBySidePreview = System.getenv("LALUNE_ANDROID_PREVIEW") == "true"
+val legacyJ5Package = System.getenv("LALUNE_ANDROID_J5") == "true"
+require(!(sideBySidePreview && legacyJ5Package)) { "Select exactly one Android compatibility package" }
 
 android {
     namespace = "com.lalune.lalune"
@@ -49,7 +51,11 @@ android {
 
     defaultConfig {
         applicationId = "com.lalune.lalune"
-        manifestPlaceholders["laluneAppLabel"] = if (sideBySidePreview) "LaLune Test" else "LaLune"
+        manifestPlaceholders["laluneAppLabel"] = when {
+            sideBySidePreview -> "LaLune Test"
+            legacyJ5Package -> "LaLune J5"
+            else -> "LaLune"
+        }
         minSdk = 24
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
@@ -67,7 +73,11 @@ android {
 
     buildTypes {
         configureEach {
-            if (sideBySidePreview) applicationIdSuffix = ".test"
+            when {
+                sideBySidePreview -> applicationIdSuffix = ".test"
+                legacyJ5Package -> applicationIdSuffix = ".j5"
+                else -> Unit
+            }
         }
         release {
             if (System.getenv("LALUNE_CI_UNSIGNED") != "true") {
