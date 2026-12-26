@@ -57,7 +57,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          B=$(dirname "$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)")
+          # Reuse the exact Android Build Tools from the successful isolated signer.
+          B="$ANDROID_HOME/build-tools/36.0.0"
+          test -x "$B/apksigner" && test -x "$B/zipalign" && test -x "$B/aapt"
           mkdir release
           for variant in test j5; do
             if [[ "$variant" == test ]]; then
@@ -87,8 +89,11 @@ jobs:
               ' "$report"
               "$B/apksigner" verify --verbose --print-certs --min-sdk-version 24 "$asset" > "$RUNNER_TEMP/cert-$variant"
               test "$(sed -n 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p' "$RUNNER_TEMP/cert-$variant" | tr '[:upper:]' '[:lower:]' | sort -u)" = "$CERT_SHA"
+              echo "Same certificate verified: $variant"
               "$B/zipalign" -c -P 16 4 "$asset"
-              "$B/aapt" dump badging "$asset" | grep -F "package: name='$pkg' versionCode='1002009' versionName='1.2.9'"
+              echo "Alignment verified: $variant"
+              "$B/aapt" dump badging "$asset" > "$RUNNER_TEMP/badging-$variant"
+              grep -F "package: name='$pkg' versionCode='1002009' versionName='1.2.9'" "$RUNNER_TEMP/badging-$variant"
             )
             cp "candidate-$variant/$asset" "candidate-$variant/$report" release/
           done
