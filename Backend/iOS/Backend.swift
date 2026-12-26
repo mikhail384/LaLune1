@@ -479,7 +479,7 @@ public final class Backend {
             "captchaMode": "auto", "vkAuthMode": "vkcalls",
             "allowHashRedistribution": false, "validateVkHashes": false,
             "enableSmartTunnel": false, "showCoreLogs": false,
-            "shareVpn": false
+            "shareVpn": false, "previewUpdates": false
         ]
     }
 
@@ -501,7 +501,8 @@ public final class Backend {
         return jsonString(from: settings) ?? "{}"
     }
 
-    private func saveSettings(_ s: [String: Any]) {
+    @discardableResult
+    private func saveSettings(_ s: [String: Any]) -> Bool {
         var copy = s
         copy["deviceId"] = getDeviceId()
         if let w = copy["workers"] as? Int {
@@ -510,8 +511,13 @@ public final class Backend {
         if let aw = copy["autoApiWorkers"] as? Int {
             copy["autoApiWorkers"] = min(max(aw, MIN_AUTO_API_WORKERS), MAX_AUTO_API_WORKERS)
         }
-        if let data = try? JSONSerialization.data(withJSONObject: copy, options: .prettyPrinted) {
-            try? data.write(to: settingsURL)
+        copy["previewUpdates"] = copy["previewUpdates"] as? Bool ?? false
+        do {
+            let data = try JSONSerialization.data(withJSONObject: copy, options: .prettyPrinted)
+            try data.write(to: settingsURL, options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -523,7 +529,7 @@ public final class Backend {
         if replacement["dns_profiles"] == nil {
             replacement["dns_profiles"] = loadSettings()["dns_profiles"]
         }
-        saveSettings(replacement)
+        guard saveSettings(replacement) else { return (500, err("settings write failed")) }
         return (200, json(["ok": true]))
     }
 
@@ -533,7 +539,7 @@ public final class Backend {
         else { return (400, err("bad json")) }
         var s = loadSettings()
         for (k, v) in patch { s[k] = v }
-        saveSettings(s)
+        guard saveSettings(s) else { return (500, err("settings write failed")) }
         return (200, json(["ok": true]))
     }
 

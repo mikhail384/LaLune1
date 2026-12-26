@@ -509,9 +509,18 @@ impl AppState {
         }
     }
 
+    /// Persist before replacing the in-memory policy, so a failed write
+    /// leaves the currently active settings intact.
+    pub fn replace_settings(&self, replacement: Settings) -> Result<()> {
+        let mut current = self.settings.write();
+        write_settings_atomic(&self.settings_path, &replacement)?;
+        *current = replacement;
+        Ok(())
+    }
+
     pub fn save_settings(&self) -> Result<()> {
         let s = self.settings.read().clone();
-        std::fs::write(&self.settings_path, serde_json::to_string_pretty(&s)?)?;
+        write_settings_atomic(&self.settings_path, &s)?;
         Ok(())
     }
 
@@ -623,4 +632,30 @@ mod tests {
         assert_eq!(home_of_uid(PASSWD, 61062), None);
         assert_eq!(home_of_uid("", 1000), None);
     }
+}
+
+/// Write complete JSON to a private, same-directory file and rename it only
+/// after successful write/sync. A failed operation never truncates the previous
+/// settings file; no separate copy of credentials is retained.
+fn write_settings_atomic(path: &std::path::Path, value: &Settings) -> Result<()> {
+    use std::io::Write;
+    let name = format!(".settings-write-{}-{}", std::process::id(), uuid::Uuid::new_v4());
+    let temp = path.with_file_name(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(&serde_json::to_vec_pretty(value)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result
 }

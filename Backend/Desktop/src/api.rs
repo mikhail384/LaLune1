@@ -530,8 +530,7 @@ async fn settings_put(
     s.normalize();
     // Device identity is managed by device_id.json, never by settings form payloads.
     s.device_id = state.settings.read().device_id.clone();
-    *state.settings.write() = s;
-    if let Err(e) = state.save_settings() {
+    if let Err(e) = state.replace_settings(s) {
         return err(500, e.to_string());
     }
     Json(json!({"ok": true})).into_response()
@@ -549,8 +548,7 @@ async fn settings_patch(
         return err(400, e.to_string());
     }
     s.device_id = state.settings.read().device_id.clone();
-    *state.settings.write() = s;
-    if let Err(e) = state.save_settings() {
+    if let Err(e) = state.replace_settings(s) {
         return err(500, e.to_string());
     }
     Json(json!({"ok": true})).into_response()

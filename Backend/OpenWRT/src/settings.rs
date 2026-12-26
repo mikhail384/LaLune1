@@ -97,6 +97,8 @@ pub struct Settings {
     /// but OpenWRT persists it so switching API targets does not reset the toggle.
     #[serde(rename = "desktopSocks5Mode")]
     pub desktop_socks5_mode: bool,
+    /// User opt-in to pre-release application updates; stable by default.
+    pub preview_updates: bool,
 }
 
 impl Default for Settings {
@@ -163,6 +165,7 @@ impl Default for Settings {
             show_core_logs: false,
             share_vpn: false,
             desktop_socks5_mode: false,
+            preview_updates: false,
         }
     }
 }
@@ -315,5 +318,25 @@ mod profile_dns_tests {
         dns.dns_address = "77.88.8.8".into();
         assert!(dns.ipv4().is_err());
         assert!(serde_json::to_value(settings).unwrap().get("dns_profiles").is_some());
+    }
+}
+
+#[cfg(test)]
+mod preview_update_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stable_default_and_beta_opt_in_survive_serialization_and_patch() {
+        let mut settings: Settings = serde_json::from_value(json!({"workers": 37})).unwrap();
+        assert!(!settings.preview_updates);
+        settings.merge_from_json(json!({"previewUpdates": true})).unwrap();
+        let data = serde_json::to_value(&settings).unwrap();
+        assert_eq!(data["previewUpdates"], true);
+        let mut reloaded: Settings = serde_json::from_value(data).unwrap();
+        assert!(reloaded.preview_updates);
+        reloaded.set_field("previewUpdates", json!(false)).unwrap();
+        assert!(!reloaded.preview_updates);
+        assert_eq!(reloaded.workers, 37);
     }
 }

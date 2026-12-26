@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.util.Base64
+import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -1183,17 +1184,21 @@ class Backend(private val context: Context) {
         put(LaLuneVpnService.SETTING_AUTO_SLEEP, true)
         put("showCoreLogs", false)
         put("shareVpn", false)
+        put("previewUpdates", false)
     }
 
+    @Synchronized
     private fun loadSettings(): JSONObject = try {
-        val settings = if (settingsFile.exists()) JSONObject(settingsFile.readText()) else defaultSettings()
+        val settings = if (settingsFile.exists() || File(settingsFile.path + ".bak").exists())
+            JSONObject(String(AtomicFile(settingsFile).readFully(), Charsets.UTF_8)) else defaultSettings()
         settings.put("deviceId", ensureDeviceId())
         val sleepKey = LaLuneVpnService.SETTING_AUTO_SLEEP
         settings.put(sleepKey, settings.optBoolean(sleepKey, true))
         settings
     } catch (_: Exception) { defaultSettings().put("deviceId", ensureDeviceId()) }
 
-    private fun saveSettings(s: JSONObject) {
+    @Synchronized
+    private fun saveSettings(s: JSONObject): Boolean {
         val w = s.optInt("workers", DEFAULT_WORKERS).coerceIn(MIN_WORKERS, MAX_WORKERS)
         val aw = s.optInt("autoApiWorkers", DEFAULT_AUTO_API_WORKERS)
             .coerceIn(MIN_AUTO_API_WORKERS, MAX_AUTO_API_WORKERS)
@@ -1247,10 +1252,22 @@ class Backend(private val context: Context) {
         s.put("deviceId", ensureDeviceId())
         val sleepKey = LaLuneVpnService.SETTING_AUTO_SLEEP
         s.put(sleepKey, s.optBoolean(sleepKey, true))
+        s.put("previewUpdates", s.optBoolean("previewUpdates", false))
+        val atomic = AtomicFile(settingsFile)
+        val output = try { atomic.startWrite() } catch (_: Exception) { return false }
+        val bytes = s.toString().toByteArray(Charsets.UTF_8)
         try {
-            settingsFile.writeText(s.toString())
+            output.write(bytes)
+            atomic.finishWrite(output)
+        } catch (_: Exception) {
+            atomic.failWrite(output)
+            return false
+        }
+        if (!runCatching { atomic.readFully().contentEquals(bytes) }.getOrDefault(false)) return false
+        runCatching {
             context.sendBroadcast(Intent(LaLuneVpnService.ACTION_SETTINGS_CHANGED).setPackage(context.packageName))
-        } catch (_: Exception) {}
+        }
+        return true
     }
 
     private fun supportsProfileDns(protocol: String): Boolean =
@@ -1262,13 +1279,13 @@ class Backend(private val context: Context) {
     private fun replaceSettings(body: String): Pair<Int, String> = try {
         val s = JSONObject(body)
         if (!s.has("dns_profiles")) loadSettings().optJSONObject("dns_profiles")?.let { s.put("dns_profiles", it) }
-        saveSettings(s); 200 to jsonOk("ok" to true)
+        if (saveSettings(s)) 200 to jsonOk("ok" to true) else 500 to jsonErr("settings write failed")
     } catch (e: Exception) { 400 to jsonErr(e.message ?: "bad json") }
 
     private fun patchSettings(body: String): Pair<Int, String> = try {
         val patch = JSONObject(body); val s = loadSettings()
         patch.keys().forEach { k -> s.put(k, patch.get(k)) }
-        saveSettings(s); 200 to jsonOk("ok" to true)
+        if (saveSettings(s)) 200 to jsonOk("ok" to true) else 500 to jsonErr("settings write failed")
     } catch (e: Exception) { 400 to jsonErr(e.message ?: "bad json") }
 
     private fun readVkToken(): String? = try {

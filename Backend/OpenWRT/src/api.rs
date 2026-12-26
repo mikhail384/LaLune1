@@ -342,8 +342,7 @@ async fn settings_put(State(state): State<Arc<AppState>>, Json(body): Json<Value
     s.normalize();
     if preserve_dns { s.dns_profiles = state.settings.read().dns_profiles.clone(); }
     s.device_id = state.settings.read().device_id.clone();
-    *state.settings.write() = s;
-    if let Err(e) = state.save_settings() {
+    if let Err(e) = state.replace_settings(s) {
         return err(500, format!(
             "Не удалось записать настройки OpenWrt ({}): {e:#}",
             state.settings_path.display()
@@ -356,8 +355,7 @@ async fn settings_patch(State(state): State<Arc<AppState>>, Json(body): Json<Val
     let mut s = state.settings.read().clone();
     if let Err(e) = s.merge_from_json(body) { return err(400, e.to_string()); }
     s.device_id = state.settings.read().device_id.clone();
-    *state.settings.write() = s;
-    if let Err(e) = state.save_settings() {
+    if let Err(e) = state.replace_settings(s) {
         return err(500, format!(
             "Не удалось записать настройки OpenWrt ({}): {e:#}",
             state.settings_path.display()

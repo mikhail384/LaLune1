@@ -44,7 +44,24 @@ void main() {
     final cache = await tester.runAsync(
       () => Directory.systemTemp.createTemp(),
     );
-    addTearDown(() => cache!.delete(recursive: true));
+    addTearDown(() async {
+      final directory = cache!;
+      // FileImage decoding runs asynchronously. Windows may briefly retain
+      // the file handle after its widget has been disposed.
+      for (var attempt = 0; ; attempt++) {
+        try {
+          await directory.delete(recursive: true);
+          return;
+        } on FileSystemException catch (error) {
+          if (!Platform.isWindows ||
+              error.osError?.errorCode != 32 ||
+              attempt >= 9) {
+            rethrow;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }
+    });
     Future<bool> select(LaLuneSeason _) async => true;
     const shell = MaterialApp(
       home: Scaffold(body: MoonButton(connected: false, onTap: _noop)),
@@ -73,6 +90,10 @@ void main() {
         endsWith('/${season.archiveName}/${Assets.lune}'),
       );
     }
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+    PaintingBinding.instance.imageCache.clear();
   });
 
   testWidgets('theme picker selects Christmas using the toolbar', (

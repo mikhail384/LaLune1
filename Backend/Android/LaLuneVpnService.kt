@@ -24,7 +24,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.LocalServerSocket
 import android.net.VpnService
 import android.os.Build
@@ -92,6 +95,8 @@ class LaLuneVpnService : VpnService() {
         const val MESSAGE_CONNECTED = "Подключено"
         const val MESSAGE_SLEEPING = "Туннель спит"
         const val MESSAGE_REATTACHING = "Возвращаю туннель"
+        const val MESSAGE_NETWORK_WAITING = "Ожидание сети"
+        const val MESSAGE_NETWORK_RECOVERING = "Восстанавливаю соединение"
 
         const val ACTION_STATUS = "com.lalune.lalune.VPN_STATUS"
         const val EXTRA_PROFILE_DNS = "profile_dns"
@@ -209,7 +214,9 @@ class LaLuneVpnService : VpnService() {
             tunnelUpdates.trySend(Unit)
         }
     }
-    private var stopping = false
+    @Volatile private var stopping = false
+    private val networkRecovery = NetworkRecoveryState()
+    @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
     /** Последнее прочитанное значение Auto-sleep; нужно тикеру для самопроверки. */
     @Volatile private var autoSleepEnabled = true
     private lateinit var coreManager: CoreManager
@@ -249,10 +256,70 @@ class LaLuneVpnService : VpnService() {
                 publishState("connecting", false, "Подключение")
                 holdTraffic()
                 startFlow()
+                startNetworkMonitoring()
             }
             "STOP", ACTION_STOP -> stopFlow()
         }
         return START_STICKY
+    }
+
+    // Observe the existing application's default network. Never select a
+    // different network, launch a core, or request provider authorization.
+    // The local TUN stays in place during an outage, respecting Kill Switch.
+    private fun startNetworkMonitoring() {
+        stopNetworkMonitoring()
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private fun relevant() = networkCallback === this && isRunning && !stopping
+
+            override fun onAvailable(network: Network) {
+                if (relevant() && networkRecovery.available(network, tunRxBytes.get())) {
+                    tunnelUpdates.trySend(Unit)
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (!relevant()) return
+                val physical = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                // Do not require Android's public validation probe: a local
+                // owner-managed endpoint may be reachable without it.
+                val usable = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                if (networkRecovery.capabilities(network, physical, usable, tunRxBytes.get())) {
+                    tunnelUpdates.trySend(Unit)
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (relevant() && networkRecovery.lost(network, tunRxBytes.get())) {
+                    tunnelUpdates.trySend(Unit)
+                }
+            }
+        }
+        networkCallback = callback
+        try {
+            manager.registerDefaultNetworkCallback(callback)
+            if (manager.activeNetwork == null &&
+                networkRecovery.noInitialNetwork(tunRxBytes.get())) {
+                tunnelUpdates.trySend(Unit)
+            }
+        } catch (_: Exception) {
+            // Monitoring is advisory. If the OS cannot provide it, preserve
+            // the existing tunnel behavior rather than blocking connections.
+            stopNetworkMonitoring()
+            notifyLog(this, "[VPN] Network monitoring unavailable")
+        }
+    }
+
+    private fun stopNetworkMonitoring() {
+        val callback = networkCallback
+        networkCallback = null
+        if (callback != null) {
+            runCatching {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
+            }
+        }
+        networkRecovery.reset()
     }
 
     @Volatile private var guard: ParcelFileDescriptor? = null
@@ -281,6 +348,7 @@ class LaLuneVpnService : VpnService() {
         if (!isRunning || stopping) return
         if (!holdTraffic()) return stopFlow()
         isRunning = false
+        stopNetworkMonitoring()
         flowJob?.cancel()
         notificationTickerJob?.cancel()
         scope.launch {
@@ -381,6 +449,8 @@ class LaLuneVpnService : VpnService() {
                 // on its own instead of staying "asleep" with the screen on.
                 val shouldSleep = autoSleepEnabled && !isDeviceInteractive()
                 if (shouldSleep != snapshotTunnelSleeping ||
+                    connectionMessage == MESSAGE_NETWORK_WAITING ||
+                    connectionMessage == MESSAGE_NETWORK_RECOVERING ||
                     snapshotProtocol.equals(Backend.PROTO_SOAR, ignoreCase = true)) {
                     tunnelUpdates.trySend(Unit)
                 }
@@ -535,15 +605,30 @@ class LaLuneVpnService : VpnService() {
             if (isRunning) publishState("connected", true, MESSAGE_REATTACHING)
         }
 
+        val networkPhase = networkRecovery.phase(tunRxBytes.get())
+        if (networkPhase == NetworkRecoveryState.Phase.WAITING) {
+            // Do not tear down the TUN or use a different underlying network.
+            // Network callbacks will wake the same session when a default
+            // physical network is available again.
+            if (isRunning && snapshotConnected &&
+                connectionMessage != MESSAGE_NETWORK_WAITING) {
+                publishState("connected", true, MESSAGE_NETWORK_WAITING)
+            }
+            return@withLock true
+        }
+
         if (tunEstablished && soarTun != 0L && !SoarTunNative.tunRunning(soarTun)) {
             publishState("error", false, "Мост TUN для Soar завершился")
             scope.launch(Dispatchers.Main) { onTunnelFailure() }
             return@withLock true
         }
 
+        val readyMessage = if (networkPhase == NetworkRecoveryState.Phase.RECOVERING)
+            MESSAGE_NETWORK_RECOVERING else MESSAGE_CONNECTED
+
         if (tunEstablished) {
-            if (connectionMessage.isNotEmpty() && connectionMessage != MESSAGE_CONNECTED) {
-                publishState("connected", true, MESSAGE_CONNECTED)
+            if (connectionMessage.isNotEmpty() && connectionMessage != readyMessage) {
+                publishState("connected", true, readyMessage)
             }
             return@withLock true
         }
@@ -567,7 +652,7 @@ class LaLuneVpnService : VpnService() {
             return@withLock false
         }
         snapshotTunnelSleeping = false
-        if (isRunning) publishState("connected", true, MESSAGE_CONNECTED)
+        if (isRunning) publishState("connected", true, readyMessage)
         true
     }
 
@@ -854,7 +939,9 @@ class LaLuneVpnService : VpnService() {
             val transport = checkNotNull(packetTransport) { "packet transport is not prepared" }
             val fdSocketName = "lalune-${UUID.randomUUID().toString().replace("-", "")}"
             val coreTunReady = CompletableDeferred<Boolean>()
-            LocalServerSocket(fdSocketName).use { server ->
+            // Android 7 local sockets have close() but do not implement Closeable.
+            val server = LocalServerSocket(fdSocketName)
+            try {
                 val jsonArgs = runtime.optJSONArray("args") ?: JSONArray()
                 val args = MutableList(jsonArgs.length()) { jsonArgs.optString(it) }
                 args += if (joreyLink == null) listOf("--tun-fd-socket", fdSocketName) else listOf(fdSocketName)
@@ -891,12 +978,9 @@ class LaLuneVpnService : VpnService() {
                         }
                     })) return false
                 val handoff = scope.async {
-                    server.accept().use { socket ->
-                        // Some Android 10 vendor builds fail to read peer
-                        // credentials for an abstract LocalServerSocket. The
-                        // socket name is a per-start random UUID and the core
-                        // is launched by this process, so a missing credential
-                        // must not break the fd handoff.
+                    val socket = server.accept()
+                    try {
+                        // Preserve the newer Android 10 peer validation and flush.
                         val peerUid = runCatching { socket.peerCredentials.uid }.getOrNull()
                         if (peerUid != null && peerUid != android.os.Process.myUid()) {
                             throw IOException("unexpected packet core socket peer")
@@ -904,6 +988,8 @@ class LaLuneVpnService : VpnService() {
                         socket.setFileDescriptorsForSend(arrayOf(coreFd))
                         socket.outputStream.write(1)
                         socket.outputStream.flush()
+                    } finally {
+                        socket.close()
                     }
                 }
                 try {
@@ -913,6 +999,8 @@ class LaLuneVpnService : VpnService() {
                 } finally {
                     handoff.cancel()
                 }
+            } finally {
+                server.close()
             }
             if (withTimeoutOrNull(15_000) { coreTunReady.await() } != true) {
                 throw IOException("$protocol did not confirm packet transport readiness")
@@ -1134,6 +1222,7 @@ class LaLuneVpnService : VpnService() {
         stopping = true
         clearGuard()
         isRunning = false
+        stopNetworkMonitoring()
         flowJob?.cancel()
         notificationTickerJob?.cancel()
         scope.launch {
@@ -1166,6 +1255,7 @@ class LaLuneVpnService : VpnService() {
 
     override fun onDestroy() {
         isRunning = false
+        stopNetworkMonitoring()
         clearGuard()
         unregisterReceiver(sleepReceiver)
         tunnelUpdates.close()
@@ -1219,6 +1309,8 @@ class LaLuneVpnService : VpnService() {
             "checking" -> "Проверка"
             "connected" -> when {
                 snapshotTunnelSleeping -> MESSAGE_SLEEPING
+                connectionMessage == MESSAGE_NETWORK_WAITING ||
+                    connectionMessage == MESSAGE_NETWORK_RECOVERING -> connectionMessage
                 isTots -> totsNotificationText(workers, tunRxBytes.get(), tunTxBytes.get())
                 else -> "Активных: $activeSessions | Трафик: $trafficMB МБ"
             }

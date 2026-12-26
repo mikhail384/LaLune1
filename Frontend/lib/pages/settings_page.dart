@@ -27,6 +27,8 @@ import '../models/dns_profile.dart';
 import '../models/config_item.dart';
 import '../models/router_info.dart';
 import '../models/settings.dart';
+import '../models/routing_rules.dart';
+import '../utils/routing_rules_files.dart';
 import '../models/vk_token_state.dart';
 import '../state/configs_notifier.dart';
 import '../state/providers.dart';
@@ -52,7 +54,12 @@ import '../widgets/binding_import_export.dart';
 import '../widgets/point_dialog.dart';
 
 class SettingsPage extends ConsumerStatefulWidget {
-  const SettingsPage({super.key});
+  const SettingsPage({super.key, this.routingImport, this.routingExport});
+
+  /// Optional file-dialog adapters for exercising the real settings UI
+  /// without relying on a host OS dialog in widget tests.
+  final Future<RoutingRules?> Function()? routingImport;
+  final Future<bool> Function(RoutingRules)? routingExport;
 
   @override
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
@@ -280,6 +287,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   Set<String> _androidVpnApps = <String>{};
   List<Map<String, dynamic>> _installedApps = [];
   bool _loadingApps = false;
+  bool _routingFileBusy = false;
   bool get _isAndroid => defaultTargetPlatform == TargetPlatform.android;
   bool get _isIos => defaultTargetPlatform == TargetPlatform.iOS;
   bool get _isDesktop =>
@@ -563,6 +571,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final stored = ref.read(settingsProvider).data;
     var s = _isJorey
         ? stored.copyWith(
+            previewUpdates: _previewUpdates,
             ipRoutingMode: _ipRoutingMode,
             ipRoutingIps: _ipRoutingIpsCtl.text.trim(),
             androidAppRoutingMode: _androidAppRoutingMode,
@@ -904,6 +913,26 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           : GlassCard(child: _buildCsqttAdvancedBlock()))),
           (_) => const SizedBox(height: 18),
         ],
+        (_) => _sectionTitle('Обновления приложения'),
+        (_) => GlassCard(child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _toggleRow('Бета-релизы', _previewUpdates, (v) {
+              setState(() => _previewUpdates = v);
+              _markDirty();
+            }),
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+              child: Text(
+                'По умолчанию предлагаются только стабильные релизы. '
+                'Включите, чтобы получать предварительные сборки; '
+                'настройка применяется после сохранения.',
+                style: TextStyle(fontSize: 11.5, height: 1.5, color: Colors.white70),
+              ),
+            ),
+          ],
+        )),
+        (_) => const SizedBox(height: 18),
         if (_isAndroid && routerState.activeRouter == null) ...[
           (_) => _sectionTitle('Продвинутые настройки Android'),
           (_) => GlassCard(child: _buildAndroidAdvancedBlock()),
@@ -1200,11 +1229,127 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
   }
 
+  bool get _hasIosRoutingDomains =>
+      _isIos && !_isTots && !_isJorey && !_isMrtt && !_isWdtt;
+
+  void _validateRoutingTarget(RoutingRules rules) {
+    final soar = _selectedConfig?.protocol.toLowerCase() == 'soar';
+    rules.validateTarget(
+      allowWhitelist: !_isDesktop && !(_isAndroid && soar),
+      allowIpv6: _isAndroid,
+      allowIosDomains: _hasIosRoutingDomains,
+      allowAndroidApps: _isAndroid,
+    );
+  }
+
+  Future<void> _exportRoutingRules() async {
+    if (_routingFileBusy || _busy || _loading) return;
+    setState(() => _routingFileBusy = true);
+    try {
+      final rules = RoutingRules.fromFields(
+        ipMode: _ipRoutingMode,
+        ipText: _ipRoutingIpsCtl.text,
+        ipComments: _isAndroid,
+        ipSemicolons: !_isDesktop,
+        domainText: _hasIosRoutingDomains ? _iosRoutingDomainsCtl.text : null,
+        androidMode: _isAndroid ? _androidAppRoutingMode : null,
+        androidApps: _isAndroid ? (_androidVpnApps.toList()..sort()) : null,
+      );
+      _validateRoutingTarget(rules);
+      final saved = await (widget.routingExport ?? saveRoutingRulesFile)(rules);
+      if (mounted && saved) Toast.show(context, 'Файл правил сохранён');
+    } on FormatException catch (error) {
+      if (mounted) Toast.show(context, error.message, isError: true);
+    } catch (_) {
+      if (mounted) Toast.show(context, 'Не удалось экспортировать файл правил', isError: true);
+    } finally {
+      if (mounted) setState(() => _routingFileBusy = false);
+    }
+  }
+
+  Future<void> _importRoutingRules() async {
+    if (_routingFileBusy || _busy || _loading) return;
+    final baseUrl = ref.read(apiClientProvider).baseUrl;
+    final configId = _selectedConfig?.id;
+    final protocol = _selectedConfig?.protocol;
+    bool sameTarget() => mounted && !_loading && !_busy &&
+        ref.read(apiClientProvider).baseUrl == baseUrl &&
+        ref.read(configsProvider).selected?.id == configId &&
+        _selectedConfig?.protocol == protocol;
+    setState(() => _routingFileBusy = true);
+    try {
+      final rules = await (widget.routingImport ?? pickRoutingRulesFile)();
+      if (rules == null || !sameTarget()) return;
+      _validateRoutingTarget(rules);
+      final ipLabel = rules.ipMode == 'whitelist' ? 'белый список' : 'чёрный список';
+      final appLabel = rules.androidMode == 'whitelist' ? 'белый список' : 'чёрный список';
+      final approved = await showConfirmDialog(
+        context,
+        title: 'Импортировать правила?',
+        message: 'IP: $ipLabel, ${rules.ips.length} записей. '
+            '${rules.iosDomains == null ? '' : 'Домены: ${rules.iosDomains!.length}. '}'
+            '${rules.androidApps == null ? '' : 'Приложения: $appLabel, ${rules.androidApps!.length}. '}'
+            'Будут заменены только указанные разделы правил в текущих настройках. '
+            'Остальные настройки и профили не меняются. '
+            'Проверьте правила, затем нажмите «Сохранить настройки».',
+        confirmLabel: 'Импортировать',
+      );
+      if (approved != true || !sameTarget()) return;
+      // All input checked before the first mutation. A missing optional
+      // platform section leaves its current fields untouched.
+      setState(() {
+        _ipRoutingMode = rules.ipMode;
+        _ipRoutingIpsCtl.text = rules.ips.join('\n');
+        if (_hasIosRoutingDomains && rules.iosDomains != null) {
+          _iosRoutingDomainsCtl.text = rules.iosDomains!.join('\n');
+        }
+        if (_isAndroid && rules.androidApps != null) {
+          _androidAppRoutingMode = rules.androidMode!;
+          _androidVpnApps = rules.androidApps!.toSet();
+        }
+      });
+      Toast.show(context, 'Правила импортированы. Сохраните настройки!');
+    } on FormatException catch (error) {
+      if (mounted) Toast.show(context, error.message, isError: true);
+    } catch (_) {
+      if (mounted) Toast.show(context, 'Не удалось импортировать файл правил', isError: true);
+    } finally {
+      if (mounted) setState(() => _routingFileBusy = false);
+    }
+  }
+
   Widget _buildRoutingBlock({required bool isOpenWrt}) {
     final isIos = !isOpenWrt && defaultTargetPlatform == TargetPlatform.iOS;
+    if (isOpenWrt) {
+      return const Text('Импорт и экспорт правил доступны в локальных настройках приложения. '
+          'Текущий бэкенд роутера не поддерживает хранение этих списков.');
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              key: const ValueKey('routing-import'),
+              onPressed: _routingFileBusy || _busy ? null : _importRoutingRules,
+              icon: const Icon(Icons.file_upload_outlined, size: 18),
+              label: const Text('Импорт правил'),
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('routing-export'),
+              onPressed: _routingFileBusy || _busy ? null : _exportRoutingRules,
+              icon: const Icon(Icons.file_download_outlined, size: 18),
+              label: const Text('Экспорт правил'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        const Text('Локальный JSON-файл: только IP, домены и правила приложений. '
+            'Экспортируются текущие поля; импорт сохраните обычной кнопкой настроек.',
+            style: TextStyle(fontSize: 11.5, height: 1.45, color: Colors.white70)),
+        const SizedBox(height: 14),
         Text(
           'IP-адреса',
           style: TextStyle(
@@ -2590,21 +2735,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           setState(() => _enableSmartTunnel = v);
           _markDirty();
         }),
-        _toggleRow('Предварительные обновления', _previewUpdates, (v) {
-          setState(() => _previewUpdates = v);
-          _markDirty();
-        }),
-        Padding(
-          padding: const EdgeInsets.only(left: 4, right: 4, bottom: 6),
-          child: Text(
-            'Включает канал pre-release: приложение будет предлагать сборки из main раньше стабильного релиза.',
-            style: TextStyle(
-              fontSize: 11.5,
-              height: 1.5,
-              color: Colors.white.withOpacity(0.55),
-            ),
-          ),
-        ),
         const SizedBox(height: 14),
         const Divider(height: 1),
         const SizedBox(height: 14),

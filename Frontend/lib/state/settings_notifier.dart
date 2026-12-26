@@ -72,6 +72,7 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
   }
 
   Future<bool> save(Settings s) async {
+    final previewChanged = s.previewUpdates != state.data.previewUpdates;
     final revision = ++_revision;
     state = state.copyWith(clearError: true);
     final api = _ref.read(apiClientProvider);
@@ -115,12 +116,20 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
             savedSettings.ipRoutingMode != s.ipRoutingMode ||
             savedSettings.ipRoutingIps != s.ipRoutingIps ||
             savedSettings.showCoreLogs != s.showCoreLogs ||
+            savedSettings.previewUpdates != s.previewUpdates ||
             savedSettings.authMode != s.authMode ||
             savedSettings.rovsSettings['authMode'] != s.rovsSettings['authMode'] ||
             savedSettings.rovsSettings['workers'] != s.rovsSettings['workers'] ||
             savedSettings.externalHashesUrl != s.externalHashesUrl) {
           throw StateError('Настройки не подтверждены бэкендом');
         }
+      } else if (previewChanged) {
+        final persisted = await api.getJson('/settings');
+        if (_disposed || revision != _revision || api.baseUrl != baseUrl) return false;
+        if (persisted['previewUpdates'] != s.previewUpdates) {
+          throw StateError('Настройки не подтверждены бэкендом');
+        }
+        savedSettings = Settings.fromJson(persisted);
       }
 
       if (_disposed || revision != _revision || api.baseUrl != baseUrl) {

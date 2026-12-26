@@ -1,0 +1,67 @@
+name: Validate integrated routing and beta channel
+on:
+  push:
+    branches: [integration/upstream-routing-beta-20261226]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rust-settings:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [Desktop, OpenWRT]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --manifest-path Backend/${{ matrix.backend }}/Cargo.toml preview_update_tests
+  frontend-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.5'
+          channel: stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Network recovery tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/network-tests"
+          javac --release 17 -d "$RUNNER_TEMP/network-tests" Frontend/android/app/src/main/java/com/lalune/lalune/NetworkRecoveryState.java Backend/Android/Tests/NetworkRecoveryStateTest.java
+          java -cp "$RUNNER_TEMP/network-tests" com.lalune.lalune.NetworkRecoveryStateTest
+      - name: Prepare app sources
+        run: |
+          DST=Frontend/android/app/src/main/kotlin/com/lalune/lalune
+          mkdir -p "$DST"
+          cp Backend/Android/*.kt "$DST/"
+          cp -r Assets Frontend/assets
+          python -m pip install Pillow
+          python make_icons.py
+          FLUTTER_BIN="$(command -v flutter)"
+          FLUTTER_ROOT="$(cd "$(dirname "$FLUTTER_BIN")/.." && pwd)"
+          python .github/scripts/patch_flutter_gradle_repositories.py --github-env "$GITHUB_ENV" "$FLUTTER_ROOT"
+          install -D -m 644 .github/scripts/android-maven-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/lalune-maven-mirror.gradle"
+      - name: Flutter tests
+        working-directory: Frontend
+        run: |
+          flutter pub get
+          flutter test test/routing_rules_test.dart test/routing_rules_page_test.dart test/settings_notifier_test.dart test/release_updates_test.dart test/settings_page_test.dart test/theme_picker_dialog_test.dart test/seasonal_theme_test.dart
+      - name: Build isolated debug candidate
+        working-directory: Frontend
+        env:
+          LALUNE_CI_UNSIGNED: 'true'
+        run: flutter build apk --debug --no-pub
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LaLune-routing-beta-debug-candidate
+          path: Frontend/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
