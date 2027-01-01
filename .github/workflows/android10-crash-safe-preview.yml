@@ -1,0 +1,310 @@
+name: Android crash-safe preview (QA only)
+
+on:
+  push:
+    branches:
+      - qa/android10-crash-safe-ci-20270101
+    paths:
+      - .github/workflows/android10-crash-safe-preview.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android10-crash-safe-preview
+  cancel-in-progress: false
+
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: '1'
+  FLUTTER_VERSION: '3.47.5'
+  RUST_VERSION: stable
+
+jobs:
+  preview:
+    name: Existing Android preview recipe, no production release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check that the only extra change is the QA workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = d1519b44153f11a2440fcd6e0e73ce6dd31d5910
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/android10-crash-safe-preview.yml'
+          test ! -f Frontend/android/key.properties
+          test ! -d Frontend/android/app/src/main/jniLibs
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Stamp the version into the project files
+        shell: bash
+        env:
+          FILE_VERSION: "1.5.0"
+        run: python .github/scripts/stamp_version.py "$FILE_VERSION"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Fix Flutter included-build Maven repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLUTTER_BIN="$(command -v flutter)"
+          FLUTTER_ROOT="$(cd "$(dirname "$FLUTTER_BIN")/.." && pwd)"
+          python .github/scripts/patch_flutter_gradle_repositories.py \
+            --github-env "$GITHUB_ENV" \
+            "$FLUTTER_ROOT"
+          install -D -m 644 .github/scripts/android-maven-mirror.init.gradle \
+            "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/lalune-maven-mirror.gradle"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Use preinstalled Android SDK
+        shell: bash
+        run: |
+          if [ -z "${ANDROID_HOME:-}" ] && [ -d "/usr/local/lib/android/sdk" ]; then
+            echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+
+      - name: Install Android NDK 27 (verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found at $SDKMANAGER"
+            ls -la "$ANDROID_HOME" || true
+            ls -la "$ANDROID_HOME/cmdline-tools" || true
+            exit 1
+          fi
+          # Accept licenses (non-fatal if already accepted)
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          # Install NDK WITHOUT suppressing errors
+          "$SDKMANAGER" "ndk;27.0.12077973"
+          NDK_DIR="$ANDROID_HOME/ndk/27.0.12077973"
+          if [ ! -x "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" ]; then
+            echo "::error::NDK 27.0.12077973 not found or incomplete at $NDK_DIR"
+            ls -la "$ANDROID_HOME/ndk/" || true
+            exit 1
+          fi
+          echo "NDK OK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Build csqtt-link for Android (all ABIs)
+        shell: bash
+        working-directory: Core/csqtt-link
+        run: |
+          set -euo pipefail
+          NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.0.12077973}"
+          TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          test -x "$TOOLCHAIN/bin/aarch64-linux-android24-clang" \
+            || { echo "::error::clang not found in $TOOLCHAIN/bin"; ls -la "$TOOLCHAIN/bin" || true; exit 1; }
+          export PATH="$TOOLCHAIN/bin:$PATH"
+
+          JNILIBS="$GITHUB_WORKSPACE/Frontend/android/app/src/main/jniLibs"
+
+          # ---- arm64-v8a ----
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
+          cargo build --release --target aarch64-linux-android
+          mkdir -p "$JNILIBS/arm64-v8a"
+          cp target/aarch64-linux-android/release/csqtt-link "$JNILIBS/arm64-v8a/libcsqtt-link.so"
+
+          # ---- armeabi-v7a ----
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/bin/armv7a-linux-androideabi24-clang"
+          export CC_armv7_linux_androideabi="$TOOLCHAIN/bin/armv7a-linux-androideabi24-clang"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/bin/llvm-ar"
+          cargo build --release --target armv7-linux-androideabi
+          mkdir -p "$JNILIBS/armeabi-v7a"
+          cp target/armv7-linux-androideabi/release/csqtt-link "$JNILIBS/armeabi-v7a/libcsqtt-link.so"
+
+          # ---- x86_64 ----
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/x86_64-linux-android24-clang"
+          export CC_x86_64_linux_android="$TOOLCHAIN/bin/x86_64-linux-android24-clang"
+          export AR_x86_64_linux_android="$TOOLCHAIN/bin/llvm-ar"
+          cargo build --release --target x86_64-linux-android
+          mkdir -p "$JNILIBS/x86_64"
+          cp target/x86_64-linux-android/release/csqtt-link "$JNILIBS/x86_64/libcsqtt-link.so"
+
+          echo "=== jniLibs after csqtt-link build ==="
+          ls -la "$JNILIBS"/*/libcsqtt-link.so
+
+      - name: Copy Android backend
+        shell: bash
+        run: |
+          DST="Frontend/android/app/src/main/kotlin/com/lalune/lalune"
+          mkdir -p "$DST"
+          cp Backend/Android/*.kt "$DST/"
+          ls -la "$DST"
+
+      - name: Copy assets
+        shell: bash
+        run: |
+          rm -rf Frontend/assets
+          cp -r Assets Frontend/assets
+
+      - name: Download pinned Android ToTS core
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch-core-asset.py ToTS tots-android-multiabi.zip tots-android-multiabi.zip
+
+      - name: Bundle Android ToTS core in jniLibs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, zipfile
+
+          with zipfile.ZipFile("tots-android-multiabi.zip") as archive:
+              for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
+                  entry = f"jniLibs/{abi}/libtots.so"
+                  destination = pathlib.Path(
+                      "Frontend/android/app/src/main/jniLibs"
+                  ) / abi / "libtots.so"
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  destination.write_bytes(archive.read(entry))
+                  destination.chmod(0o755)
+                  print(f"Bundled {destination}")
+          PY
+
+      - name: Download core binaries (jniLibs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Frontend/android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            python3 scripts/fetch-core-asset.py csqtt-core "libclient-android-$abi.so" "Frontend/android/app/src/main/jniLibs/$abi/libclient-android-$abi.so"
+            python3 scripts/fetch-core-asset.py csqtt-219 "libclient-android-$abi.so" "Frontend/android/app/src/main/jniLibs/$abi/libcsqtt219.so"
+            python3 scripts/fetch-core-asset.py csqttr-core "libclient-android-$abi.so" "Frontend/android/app/src/main/jniLibs/$abi/libcsqttr-android-$abi.so"
+            python3 scripts/fetch-core-asset.py RoVS "libclient-android-$abi.so" "Frontend/android/app/src/main/jniLibs/$abi/librovs-android-$abi.so"
+          done
+
+      - name: Build Android local DNS resolver
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.0.12077973}"
+          cargo test --locked --manifest-path Core/lalune-dns/Cargo.toml
+          bash scripts/build-lalune-dns-android.sh "$ndk" Frontend/android/app/src/main/jniLibs
+
+      - name: Build Android Soar core
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.0.12077973}"
+          bash scripts/build-soar-android.sh "$ndk" Frontend/android/app/src/main/jniLibs
+
+      - name: Build Android Jorey core
+        shell: bash
+        run: |
+          set -euo pipefail
+          # LuaJIT's ARMv7 code generator is a 32-bit host executable.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-multilib
+          ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.0.12077973}"
+          bash scripts/build-jorey-android.sh "$ndk" Frontend/android/app/src/main/jniLibs
+
+      - name: Copy Lua scripts to assets
+        shell: bash
+        run: |
+          mkdir -p Frontend/android/app/src/main/assets
+          cp Core/SmartTunnel.lua   Frontend/android/app/src/main/assets/SmartTunnel.lua
+          cp Core/csqtt_decode.lua  Frontend/android/app/src/main/assets/csqtt_decode.lua
+
+      - name: Install Pillow for launcher icons
+        run: python -m pip install --upgrade pip Pillow
+
+      - name: Generate icons (foreground + ico)
+        run: python make_icons.py
+
+      - name: Flutter pub get
+        working-directory: Frontend
+        run: flutter pub get
+
+      - name: Generate launcher icons (mipmap + AppIcon)
+        working-directory: Frontend
+        run: flutter pub run flutter_launcher_icons
+
+      - name: Build temporary signed crash-safe preview only
+        working-directory: Frontend
+        env:
+          LALUNE_CI_UNSIGNED: "true"
+          LALUNE_ANDROID_PREVIEW: "true"
+        run: |
+          set -euo pipefail
+          flutter build apk --release --target-platform android-arm64
+          tools_dir=$(dirname "$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)")
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          "$tools_dir/aapt" dump badging "$apk" | grep -F "package: name='com.lalune.lalune.test'"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/lalune-preview.jks" -storepass android             -keypass android -alias test -dname "CN=LaLune CI Preview" -keyalg RSA -keysize 2048 -validity 30
+          "$tools_dir/zipalign" -f -P 16 4 "$apk" "$RUNNER_TEMP/lalune-preview-aligned.apk"
+          mkdir -p ../Output
+          "$tools_dir/apksigner" sign --ks "$RUNNER_TEMP/lalune-preview.jks" --ks-pass pass:android             --out ../Output/LaLune-Android-crash-safe-preview.apk "$RUNNER_TEMP/lalune-preview-aligned.apk"
+          "$tools_dir/apksigner" verify ../Output/LaLune-Android-crash-safe-preview.apk
+
+      - name: Verify the preview package and all staged arm64 native assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=Output/LaLune-Android-crash-safe-preview.apk
+          test -s "$APK"
+          tools_dir=$(dirname "$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)")
+          "$tools_dir/apksigner" verify --verbose "$APK"
+          "$tools_dir/aapt" dump badging "$APK" | grep -F "package: name='com.lalune.lalune.test'"
+          "$tools_dir/aapt" dump badging "$APK" | grep -F "sdkVersion:'24'"
+          "$tools_dir/aapt" dump badging "$APK" | grep -F "arm64-v8a"
+          python - <<'PY'
+          import pathlib, zipfile
+          f = pathlib.Path('Output/LaLune-Android-crash-safe-preview.apk')
+          staged = pathlib.Path('Frontend/android/app/src/main/jniLibs/arm64-v8a')
+          expected = {p.name for p in staged.glob('*.so') if p.stat().st_size > 0}
+          assert len(expected) >= 8, "Unexpectedly incomplete native assets"
+          with zipfile.ZipFile(f) as apk:
+              contents = set(apk.namelist())
+              missing = sorted(f'lib/arm64-v8a/{name}' for name in expected if f'lib/arm64-v8a/{name}' not in contents)
+              assert not missing, f'Incomplete APK: {missing}'
+              assert not any('/libmrtt.so' in n or '/libmdtt.so' in n or '/libwdtt.so' in n for n in contents)
+          print("APK includes all staged arm64 native libraries.")
+          PY
+          (cd Output && sha256sum LaLune-Android-crash-safe-preview.apk > SHA256SUMS.txt)
+          cat > Output/NOTICE.txt <<'EOF'
+          QA crash-safe preview only. This is not a production release.
+          Source: d1519b44153f11a2440fcd6e0e73ce6dd31d5910
+          Package uses the project's existing com.lalune.lalune.test preview profile.
+          Signed with a temporary test key; not an update to a production APK.
+          Android 10 ToTS is deliberately rejected by the compatibility guard.
+          No ToTS network test has been performed. No installation or release publication.
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LaLune-Android-crash-safe-preview-TEST-ONLY
+          path: |
+            Output/LaLune-Android-crash-safe-preview.apk
+            Output/SHA256SUMS.txt
+            Output/NOTICE.txt
+          if-no-files-found: error
+          retention-days: 7
