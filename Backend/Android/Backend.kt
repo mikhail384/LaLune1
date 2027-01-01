@@ -2045,6 +2045,21 @@ class Backend(private val context: Context) {
         if (retiredProtocol(protocol)) {
             return 400 to jsonErr("Этот протокол больше не поддерживается")
         }
+        // Reject the known Android platform API incompatibility before starting
+        // a service, core, or permission request. Do not retry or select another
+        // profile, and never replace the state of an already active connection.
+        AndroidVpnStartupCompatibility.refusal(Build.VERSION.SDK_INT, protocol)?.let { refusal ->
+            if (AndroidVpnStartupCompatibility.canPublishRefusal(
+                    vpnConnected, vpnState, LaLuneVpnService.snapshotConnected,
+                    LaLuneVpnService.snapshotConfigId,
+                )) {
+                vpnState = "error"
+                vpnMessage = refusal
+                emit("status", JSONObject().put("connected", false)
+                    .put("state", vpnState).put("message", vpnMessage))
+            }
+            return 400 to jsonErr(refusal)
+        }
         val settings = CoreManager.effectiveSettings(persistedSettings, protocol)
         val profileDns = persistedSettings.optJSONObject("dns_profiles")?.optJSONObject(selectedId.toString())
         if (profileDns != null) {
