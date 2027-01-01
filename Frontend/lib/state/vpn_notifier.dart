@@ -10,6 +10,7 @@ import '../api/api_exception.dart';
 import '../api/sse_client.dart';
 import '../models/config_item.dart';
 import '../models/vpn_status.dart';
+import '../models/pending_vpn_display.dart';
 import '../utils/mrtt_max_turn.dart';
 import '../utils/wb_chat_session.dart';
 import 'configs_notifier.dart';
@@ -171,6 +172,7 @@ class VpnNotifier extends StateNotifier<VpnStatus> {
         } else {
           _syncMaxBridge(false);
         }
+        if (reportedState == 'error') _connectingSince = null;
         if (!connected && !_isConnectTransition(reportedState)) {
           _disconnectingSince = null;
         }
@@ -207,33 +209,19 @@ class VpnNotifier extends StateNotifier<VpnStatus> {
         _syncMaxBridge(true);
       }
 
-      if (next.connected) {
+      final effective = displayPolledVpnStatus(
+        previous: state,
+        reported: next,
+        connecting: _isTransitionPending(_connectingSince),
+        disconnecting: _isTransitionPending(_disconnectingSince),
+      );
+      // An authoritative terminal report also ends the local transition.
+      if (identical(effective, next) &&
+          (next.connected || !_isConnectTransition(next.state))) {
         _connectingSince = null;
         _disconnectingSince = null;
-        state = next;
-      } else if (_isConnectTransition(next.state)) {
-        // Backend owns the detailed startup state machine (Подключение ->
-        // Проверка), so preserve it verbatim.
-        state = next;
-      } else if (_isTransitionPending(_connectingSince)) {
-        // Keep the initial transitional UI only while the backend still reports
-        // a plain disconnected state.
-        state = state.copyWith(
-          state: 'connecting',
-          connected: false,
-          message: next.message.isNotEmpty ? next.message : state.message,
-        );
-      } else if (_isTransitionPending(_disconnectingSince)) {
-        state = state.copyWith(
-          state: 'disconnecting',
-          connected: false,
-          message: state.message,
-        );
-      } else {
-        _connectingSince = null;
-        _disconnectingSince = null;
-        state = next;
       }
+      state = effective;
     } catch (_) {
       // backend offline — оставляем как есть
     } finally {
